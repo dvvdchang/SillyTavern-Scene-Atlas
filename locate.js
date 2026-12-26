@@ -60,6 +60,9 @@ function visibleText(message) {
 
 // Carry the subject only across an explicit arrival or luggage action, not arbitrary narrative.
 const arrivalLead = /^(玩家|我们|咱们|你们|你|我)(?:刚刚|刚|已经|才)?(?:下了?车|下了?船|下了?飞机|出了?站|拿起行李|背起背包)$/;
+// Time alone is not an arrival. Only remove a duration immediately before
+// a completed action; future/conditional clauses still go through the guards.
+const elapsed = /^(?:又过了|过了|约)?(?:[零一二三四五六七八九十百两几半\d]{1,6}个?半?(?:小时|钟头|分钟|天|日|夜|刻钟)|半天|半晌)(?:之?后|过去后)(?=终于|已经|总算|顺利|抵达了|到达了|来到了|到了|上了岸|(?:我|你|玩家)(?:已经|终于|总算|抵达了|到达了|到了))/;
 const carried = /^(?:背着(?:背包|书包|行囊|包)|(?:拖|拎|提|拉|带)着(?:行李箱|行李|箱子|背包|包))\s*/;
 
 function arrivalSubject(pieces, index) {
@@ -88,11 +91,15 @@ export function detect(message, playerName = '', names=[]) {
 }
 function inTransit(action) {
     const aboard=/^(?:还|仍|仍然|一直|依然)?(?:坐|待|站)?在(?:开往|前往|驶往|去)?[^你我他她，。]{0,20}?(?:列车|火车|高铁|车|地铁|巴士|公交|飞机|船|渡轮)(?:上|里|中|厢里|厢中)(?:了)?$/;
-    const boarding=/^(?:坐上|登上|上了|搭上|乘上|坐进|钻进)了?(?:(?:开往|前往|驶往|去)[^你我他她，。]{1,20}?的)?(?:这辆|一辆|这趟|一趟)?(?:列车|火车|高铁|地铁|车|大巴|巴士|公交车?|飞机|船|渡轮|出租车|网约车)(?:了)?$/;
+    const boarding=/^(?:坐上|登上|上了|搭上|乘上|坐进|钻进|换了|换乘了)了?(?:(?:开往|前往|驶往|去)[^你我他她，。]{1,20}?的)?(?:这辆|一辆|这趟|一趟)?(?:列车|火车|高铁|地铁|车|大巴|巴士|公交车?|飞机|船|渡轮|出租车|网约车)(?:了)?$/;
     return aboard.test(action) || boarding.test(action) || /^(?:上车了|上船了|(?:还|仍然?|一直)?在(?:乘坐|坐)(?:高铁|火车|地铁|大巴|公交车|飞机|船))$/.test(action) ||
          /^(?:还|仍然?|一直)?在(?:去|前往|赶往|驶往)[^你我他她，。]{1,20}的(?:路上|途中)$/.test(action);
 }
-export function detectScene(message, playerName = '', names=[]) {
+function transitDestination(action) {
+    const explicit=action.match(/(?:开往|前往|驶往|去|赶往)([^，。的]{2,30})的(?:列车|火车|高铁|地铁|车|大巴|巴士|公交车?|飞机|船|渡轮|路上|途中)/);
+    return explicit?.[1]??'';
+}
+export function detectScene(message, playerName = '', names=[], onTransit) {
     if (!message || message.is_system) return '';
     const visible = visibleText(message);
     const tagged = [...visible.matchAll(/<location>\s*([^<>\n]{2,40})\s*<\/location>/gi)];
@@ -109,7 +116,8 @@ export function detectScene(message, playerName = '', names=[]) {
         const pieces = clause.split(/[，,]/).map(s => {
             const piece = s.trim().replace(/^[*（(]+|[*）)]+$/g, '');
             const named=playerName && piece.startsWith(playerName)?'玩家'+piece.slice(playerName.length):piece;
-            return named.replace(/^(玩家|我|你)(?:和|与|跟)[\u3400-\u9fff]{1,5}?(?=从|一起从|抵达|到达)/,'$1')
+            if (hypothetical.test(named)) return named;
+            return named.replace(elapsed,'').replace(/^(玩家|我|你)(?:和|与|跟)[\u3400-\u9fff]{1,5}?(?=(?:一起)?(?:从|抵达|到达|换了船|换乘了|上了船|登上了|在.{2,30}(?:下了?船|上了?岸|下了?车)))/,'$1')
                 .replace(/^(?:出租车|司机|大巴|专车)(?:把|将)(我|你|玩家)送到/,'$1来到');
         });
         const stop = pieces.findIndex(piece => hypothetical.test(piece));
@@ -131,7 +139,10 @@ export function detectScene(message, playerName = '', names=[]) {
             const rest = piece.replace(/^(?:玩家|我们|咱们|你们|你|我)(?:终于|已经|刚刚|刚|现在|目前|此刻|顺利|总算|又|也|已|正|就|先|一起|仍然|仍|还|随后|然后|接着|最后|最终){0,3}/,'');
             if (rest === piece) continue;
             const action = rest.replace(carried, '').replace(/^(?:缓步|快步|慢慢|径直|大步|终于|随后|最后|最终)/, '');
-            if (inTransit(action)) return implicit || '途中';
+            if (inTransit(action)) {
+                if (!implicit) onTransit?.(transitDestination(action));
+                return implicit || '途中';
+            }
             const back=action.match(/^回(?:到)?了?(.{1,18}?)了?$/);
             if (back && (names.includes(back[1])||referenceSpec(back[1])))return back[1];
             const match = action.match(/^(?:抵达了?|到达了?|来到了?|走到了?|到了|去了|进了|(?:走出|走进|踏进|踏入|步入|跨进|进入|回到)了?|身处|位于|站在|停在|置身于|正在|在)(.{2,40})$/)
@@ -139,9 +150,33 @@ export function detectScene(message, playerName = '', names=[]) {
             const from = action.match(/^从(.{2,30}?)(?:走了?出来|出来了?|出站了?)$/);
             if (!match && !from) continue;
             const raw = (match || from)[1].split(/(?:之后|停下|下车|等车|等人|等你|散步|坐下|抬头|转身|吃饭|喝咖啡|出站(?!口)|下了车|[，。！…—])/)[0];
-            const name = candidate(raw,names);
+            const landed=raw.replace(/(?:下了?船|下了?渡轮|上了?岸|靠岸|下了?飞机)了?$/,'');
+            const name = candidate(landed,names);
             if (name && (names.includes(name) || stationArea(name) || stationParts(name)?.detail || referenceSpec(name) || placeEnd.test(name) || /^(?:北京|上海|广州|深圳|成都|杭州|重庆|武汉|南京|西安|天津|东京|香港|大阪|京都|伦敦|巴黎|纽约|首尔|台北|横滨|新宿|涩谷)$/.test(name))) return implicit||name;
         }
     }
     return fallback;
+}
+
+// If a requested end marker is missing, never convert a glimpse of a
+// landmark into an arrival. A change of scene plus the player's presence
+// can justify asking about a previously known, explicitly intended target.
+export function possibleArrival(user,reply,playerName,name) {
+    if (!user?.is_user || reply?.is_user || reply?.is_system || !name || name.length<2)return false;
+    const intent=visibleText(user);
+    const pos=intent.lastIndexOf(name);
+    if(pos<0)return false;
+    const lead=intent.slice(0,pos).split(/[。！？\n]/).at(-1);
+    if(!/(?:去|前往|赶往|赶到|走到|送到|直奔)$/.test(lead) ||
+        /不去|没去|别去|不要|不想|改天|还没|计划|准备|打算|明天|假如|如果|想象|梦见/.test(lead) ||
+        /^[吗？?]/.test(intent.slice(pos+name.length)))return false;
+    let text=visibleText(reply).replace(/<[^>]+>/g,' ').replace(/[“「『"][^”」』"\n]*[”」』"]/g,' ');
+    const at=text.lastIndexOf(name);
+    if(at<0 || /想象|假如|回忆|梦见|明天|计划|打算|要是/.test(text.slice(Math.max(0,at-28),at)))return false;
+    const tail=text.slice(at+name.length);
+    if(!/(?:大堂|大厅|门厅|前台|柜台|室内|站厅|候车室|院内|院子里|走廊里|推门而入|进了门)/.test(tail.slice(0,320)))return false;
+    if(/还没到|并未进入|没进去|没有进去|仍在路上|还在路上|离开了|折返回/.test(tail))return false;
+    const actors=['你','玩家'];
+    if(playerName?.length>=2)actors.push(playerName);
+    return actors.some(who=>tail.split(who).slice(1).some(after=>/^(?:正|已|已经|也|跟着|在)?(?:坐在|站在|落座|起身|走进|坐下|接过|递出|签字|办理|推门)/.test(after)));
 }

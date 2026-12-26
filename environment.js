@@ -1,4 +1,5 @@
 import { label, meters, valid } from './geo.js';
+import {sceneGeometry, nearestAxis} from './spatial.js';
 import Pbf from './vendor/pbf.js';
 import { VectorTile } from './vendor/vector-tile.js';
 
@@ -8,7 +9,7 @@ const land={residential:'住宅区',commercial:'商业区',industrial:'工业用
     university:'大学用地',hospital:'医院用地',school:'学校用地',military:'军事用地',cemetery:'墓地',bus_station:'客运站用地'};
 const cover={wood:'林地',grass:'草地',ice:'冰雪',wetland:'湿地',sand:'沙地',farmland:'农田',rock:'裸岩'};
 const waterways={river:'河流',stream:'溪流',canal:'运河',lake:'湖泊',ocean:'海面',reservoir:'水库',dock:'港池'};
-const focus=['landuse','landcover','park','water','waterway','transportation_name','transportation','aeroway','mountain_peak'];
+const focus=['landuse','landcover','park','water','waterway','water_name','place','transportation_name','transportation','aeroway','mountain_peak'];
 
 export function nearest(lines,x,y,polygon=false){
     let dist=Infinity, dx=0, dy=0, inside=false;
@@ -30,13 +31,18 @@ function describe(layer,p,inside) {
     if(layer==='landuse' && land[c]) return [inside?'area':'district',land[c]];
     if(layer==='landcover' && cover[c])return ['land',cover[c]];
     if(layer==='park')return ['park',name||'公园绿地'];
-    if(layer==='mountain_peak' && name)return ['peak',name];
+    if(layer==='mountain_peak' && name && c!=='ridge')return ['peak',name];
+    if(layer==='place' && name && /^(quarter|hamlet|village|neighbourhood|suburb|town|island)$/.test(c))return ['locality',name];
+    if(layer==='water_name' && name)return ['waterLabel',name,true];
     if(layer==='water'||layer==='waterway') {
-        if(!name&&!waterways[c]) return;
-        return ['water',name||waterways[c],true];
+        if(p.brunnel==='tunnel'||(!name&&!waterways[c]))return;
+        return [layer==='waterway'&&name?'watercourse':'water',name||waterways[c],true];
     }
     if(layer==='aeroway' && ['runway','aerodrome'].includes(c))return ['air',c==='runway'?'机场跑道':'机场用地',true];
-    if(layer==='transportation_name'&& name && /^(primary|secondary|tertiary|trunk|motorway|minor|residential)$/.test(c))return ['road',name];
+    if(layer==='transportation_name' && name && p.brunnel!=='tunnel' && !/隧道$/.test(name)) {
+        if(/^(primary|secondary|tertiary|trunk|motorway)$/.test(c))return ['artery',name];
+        if(/^(minor|residential)$/.test(c))return ['road',name];
+    }
     if(layer==='transportation'){
         if(p.brunnel==='tunnel')return;
         if(p.brunnel==='bridge' && c!=='rail')return ['bridge','桥梁或高架'];
@@ -44,7 +50,7 @@ function describe(layer,p,inside) {
         if(c==='motorway'||c==='trunk')return ['main',c==='motorway'?'高速公路':'主干道',true];
     }
 }
-function collect(bytes,tx,ty,scale,radius,facts){
+function collect(bytes,tx,ty,scale,radius,facts,geometry){
     const tile=new VectorTile(new Pbf(bytes));
     for(const layer of focus){
         const bucket=tile.layers[layer];
@@ -54,12 +60,24 @@ function collect(bytes,tx,ty,scale,radius,facts){
             const feature=bucket.feature(i);
             const p=feature.properties;
             if(!describe(layer,p,false))continue;
-            const geom=nearest(feature.loadGeometry(),x,y,feature.type===3);
+            const lines=feature.loadGeometry();
+            const geom=nearest(lines,x,y,feature.type===3);
             const distance=Math.round(geom.distance*meter);
             if (!Number.isFinite(distance)||distance>radius)continue;
             const [kind,name,caution=false]=describe(layer,p,geom.inside);
-            const old=facts.get(kind);
-            if(!old||distance<old.distance)facts.set(kind,{kind,name,caution,distance,direction:geom.direction,inside:geom.inside});
+            if(layer==='waterway'||layer==='water'||layer==='transportation') {
+                const local=lines.map(line=>line.map(pt=>({x:(pt.x-x)*meter,y:(pt.y-y)*meter})));
+                geometry.add(layer,p,local,feature.type);
+            }
+            const slot=['waterLabel','watercourse','peak'].includes(kind)?kind+'-'+name:kind;
+            const old=facts.get(slot);
+            if(!old||distance<old.distance) {
+                const fact={kind,name,caution,distance,direction:geom.direction,inside:geom.inside};
+                if(feature.type===2 && ['road','artery','rail','watercourse'].includes(kind))fact.axis=nearestAxis(lines,x,y);
+                if(kind==='peak' && p.ele!=null && p.ele!=='' && Number.isFinite(Number(p.ele)) && Number(p.ele)>=-500 && Number(p.ele)<9000)
+                    fact.height=Math.round(Number(p.ele));
+                facts.set(slot,fact);
+            }
         }
     }
 }
@@ -67,12 +85,16 @@ export function formatFacts(facts) {
     const list=[...facts.values()];
     const where=f=>f.inside?'所在范围':f.distance<15?'近旁':f.direction+'约'+meters(f.distance);
     const unique=new Set(),lines=[];
-    for(const f of list.sort((a,b)=>a.distance-b.distance)){
-        if(unique.has(f.name))continue;
+    const used={};
+    for(const f of list.sort((a,b)=>a.distance-b.distance || a.name.localeCompare(b.name))){
+        if(unique.has(f.name)||(used[f.kind]||0)>=2)continue;
         unique.add(f.name);
-        lines.push({kind:f.kind,text:where(f)+' · '+f.name,caution:f.caution});
+        used[f.kind]=(used[f.kind]||0)+1;
+        const detail=f.height!=null?'（峰顶海拔'+f.height+'米）':f.axis&&f.kind!=='rail'?'（局部'+f.axis+'走向）':'';
+        const basis=f.kind==='watercourse'?'水道线':f.kind==='waterLabel'||f.kind==='locality'?'标注点':'';
+        lines.push({...f,text:where(f)+' · '+f.name+basis+detail});
     }
-    return lines.slice(0,8);
+    return lines.slice(0,20);
 }
 export function tileWindow(point,range){
     const radius=Math.min(range,1000);
@@ -113,7 +135,7 @@ export function createEnvironment(request=fetch) {
                 metadata={pattern,until:Date.now()+3600000};
             }
             const {radius,tiles,scale}=tileWindow(point,range);
-            const facts=new Map();
+            const facts=new Map(), geometry=sceneGeometry(point,radius);
             const result=await Promise.allSettled(tiles.map(async t=>{
                 const url=metadata.pattern.replace('{z}',t.z).replace('{x}',t.x).replace('{y}',t.y);
                 let bytes=force?null:cache.get(url);
@@ -124,11 +146,13 @@ export function createEnvironment(request=fetch) {
                     if(cache.size>=10)cache.delete(cache.keys().next().value);
                     cache.set(url,bytes);
                 }
-                collect(bytes,t.tx,t.ty,scale,radius,facts);
+                collect(bytes,t.tx,t.ty,scale,radius,facts,geometry);
             }));
             signal.throwIfAborted();
             if(result.every(r=>r.status==='rejected'))throw Error('未能读取附近地理数据');
-            return {lines:formatFacts(facts),partial:result.some(r=>r.status==='rejected'),radius};
+            const resultData={lines:formatFacts(facts),partial:result.some(r=>r.status==='rejected'),radius};
+            // This callback is consumed by the session and never persisted.
+            return {...resultData,relate:geometry.relate};
         },
     };
 }

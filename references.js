@@ -4,7 +4,12 @@ import { isStation } from './places.js';
 // Deliberately require a demonstrative or a classifier. "第二人民医院" is a name.
 const types = [
     [/^(?:车站|火车站|高铁站|地铁站|汽车站|站)$/, p=>isStation(p)||/[站駅]$/.test(p.name)],
-    [/^(?:码头|渡口)$/, p=>p.type==='ferry_terminal'||/码头|渡口/.test(p.name)],
+    [/^(?:码头|渡口)$/, p=>p.type==='ferry_terminal'||p.kind==='渡口'||/码头|渡口/.test(p.name)],
+    [/^(?:遗迹|遗址|废墟)$/, p=>p.kind==='遗迹'||/遗址|遗迹|废墟/.test(p.name)],
+    [/^(?:港|港口|海港)$/, p=>p.kind==='港口'||/港口?$/.test(p.name)],
+    [/^(?:灯塔|塔)$/, p=>/塔$/.test(p.name)],
+    [/^(?:小镇|城镇|镇子|村庄|城市|城)$/, p=>p.kind==='城镇'||/[村镇城]$/.test(p.name)],
+    [/^(?:驿站|驿馆)$/, p=>/驿|驿站|驿馆/.test(p.name)],
     [/^(?:面馆|面店|拉面馆)$/, p=>/面馆|面店|面庄|拉面/.test(p.name)],
     [/^(?:咖啡店|咖啡厅|咖啡馆)$/, p=>/咖啡|cafe|coffee/i.test(p.name+' '+p.type)],
     [/^(?:餐厅|饭店|餐馆|小吃店)$/, p=>p.kind==='餐饮'&&!/^(?:cafe|bar|pub|tea|coffee)$/.test(p.type)],
@@ -20,7 +25,7 @@ const number = s => Number(s)||['','一','二','三','四','五','六','七','�
 export function referenceSpec(input) {
     const text = label(input).replace(/\s/g,'');
     const ordinal=text.match(/^(?:附近的|刚才的|(?:刚才)?(?:你)?推荐的)?第([一二三四五六七八九十]{1,2}|\d{1,2})(家|个|座|处|间|所|条)(.*)$/);
-    const recent=text.match(/^(刚才去过|刚才经过|刚才住|刚才说|刚才提到|刚才推荐|刚才|之前|先前|上一个|上一家|刚刚|昨晚住|上次住|住过|刚去过|刚离开)?的?(那家|那个|那座|那间|那处|那所|这家|这个|这座|这间)?(.*)$/);
+    const recent=text.match(/^(刚才去过|刚才经过|刚才住|刚才说|刚才提到|刚才推荐|刚才|之前|先前|上一个|上一家|刚刚|昨晚住|上次住|住过|刚去过|刚离开)?的?(那家|那个|那座|那间|那处|那所|那片|这家|这个|这座|这间|这片|这处)?(.*)$/);
     if (!ordinal && !recent?.[1] && !recent?.[2]) return null;
     const noun=ordinal?.[3]??recent[3];
     const filter=types.find(([re])=>re.test(noun))?.[1];
@@ -63,10 +68,10 @@ function mentioned(choices, message, ordinal) {
 
 // A null result permits ordinary map lookup. Even with no match, a recognized
 // reference stays local. Never send "第二家面馆" as a query or invent a location.
-export function resolveLocal(input,last,history,reply,radius) {
+export function resolveLocal(input,last,history,reply,radius,worldPlaces=null) {
     const spec=referenceSpec(input);
     if (!spec && !last?.point) return null;
-    const nearby=(Array.isArray(last?.places)?last.places:[]).filter(p=>
+    const nearby=worldPlaces??(Array.isArray(last?.places)?last.places:[]).filter(p=>
         valid(p) && label(p.name) && relative(last.point,p).distance<=radius);
     if (!spec) {
         const choices=nearby.filter(p=>label(p.name)===input);
@@ -74,10 +79,10 @@ export function resolveLocal(input,last,history,reply,radius) {
     }
     if (!spec.filter) return {choices:[]};
     if (spec.history) {
-        const visited=history.filter(spec.filter).filter(p=>!spec.previous || !last?.point || relative(p,last.point).distance>3);
+        const visited=history.filter(spec.filter).filter(p=>!spec.previous || !last?.point || (worldPlaces?p.id!==last.point.id:relative(p,last.point).distance>3));
         const point=visited[0];
         const origin=last?.point || history[0];
-        return {point:point && (!origin || relative(point,origin).distance<=80000)?point:null,choices:visited};
+        return {point:point && (worldPlaces || !origin || relative(point,origin).distance<=80000)?point:null,choices:visited};
     }
     const choices=nearby.filter(spec.filter);
     const {listed,indexed}=mentioned(choices,reply,spec.ordinal);

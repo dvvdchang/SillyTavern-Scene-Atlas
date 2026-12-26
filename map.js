@@ -1,5 +1,6 @@
 import { clamp, MAX_LAT, pointName, meters } from './geo.js';
 import { vectorSurface } from './layers.js';
+import { onlineTrail, paperMap } from './world-view.js';
 
 const wrap = (n, width) => (n % width + width) % width;
 const size = zoom => 256 * 2 ** zoom;
@@ -15,6 +16,7 @@ export function unproject(x, y, zoom) {
 
 export function mapView(host, pick, options, onMode) {
     const $ = name => host.querySelector(name);
+    const paper=paperMap(host,pick), track=$('.online-track');
     const tiles = $('.tiles'), overlay = $('.marks'), warning = $('.tile-error');
     let zoom = 2, center = {lat: 27, lon: 95}, model, draft, fit = true, lastPoint, inert = true;
     let pan, wheelAt = 0, pinch = null;
@@ -102,6 +104,10 @@ export function mapView(host, pick, options, onMode) {
             overlay.append(el);
             return el;
         }
+        onlineTrail(track,model,p=>{
+            const pos=project(p,zoom);
+            return {x:w+wrap(pos.x-c.x+size(zoom)/2,size(zoom))-size(zoom)/2,y:pos.y-top};
+        },w*2,h*2);
         const p = model.point;
         if (p) {
             const radius = model.radius / scale(p.lat);
@@ -215,7 +221,7 @@ export function mapView(host, pick, options, onMode) {
     listen($('.plus'),'click',() => changeZoom(1));
     listen($('.minus'),'click',() => changeZoom(-1));
     listen($('.center'),'click',() => {
-        if (model?.point) { center = model.point; fit = true; draw(); }
+        if (!inert && model?.point) { center = model.point; fit = true; draw(); }
     });
     listen(warning,'click',() => { tiles.replaceChildren(); draw(); });
     listen(note,'click',()=>{failed=false;draw();});
@@ -223,23 +229,45 @@ export function mapView(host, pick, options, onMode) {
     resize.observe(host);
     return {
         update(data, preview, open) {
-            inert = !open || !data.enabled;
+            const wasActive=!inert;
+            inert = !open || !data.enabled || data.local;
+            $('.world-fit').hidden=!data.local;
+            $('.layer-toggle').hidden=data.local;
+            $('.credit').hidden=data.local;
             if (inert) {
-                surface.stop();
+                if(wasActive)surface.stop();
+                track.hidden=true;
+                warning.hidden=true;
                 failed=false;
                 note.hidden=true;
                 tiles.replaceChildren();
                 overlay.replaceChildren();
                 pointers.clear();
                 pan = pinch = null;
-                if (!data.enabled) lastPoint = null;
+                if (!data.enabled || data.local) lastPoint = null;
+                if (data.local) {
+                    $('.vector').hidden=true;
+                    model=draft=null;
+                }
+                paper.update(data,preview,Boolean(open && data.enabled && data.world));
+
                 return;
             }
+            paper.update(data,preview,false);
+            if(!model) {center=data.point??{lat:27,lon:95};zoom=2;fit=true;}
             if (data.point?.lat !== lastPoint?.lat || data.point?.lon !== lastPoint?.lon || data.radius !== model?.radius) {
                 center = data.point ?? {lat:27, lon:95};
                 if (!data.point) zoom = 2;
                 fit = true;
                 lastPoint = data.point;
+            }
+            if(data.route && (!model?.route || data.route.to.lat!==model.route.to.lat || data.route.to.lon!==model.route.to.lon)) {
+                const {x:w,y:h}=half(), a=project(data.route.from,2), b=project(data.route.to,2);
+                const dx=wrap(b.x-a.x+512,1024)-512;
+                const factor=Math.min(w*1.3/Math.max(0.0001,Math.abs(dx)),h*1.1/Math.max(0.0001,Math.abs(a.y-b.y)));
+                zoom=clamp(2+Math.floor(Math.log2(factor)),2,18);
+                center=unproject(a.x+dx/2,(a.y+b.y)/2,2);
+                fit=false;
             }
             if (preview && preview !== draft) {
                 center = preview;
@@ -254,6 +282,6 @@ export function mapView(host, pick, options, onMode) {
             if(reset) {surface.stop();failed=false;note.hidden=true;tiles.replaceChildren();}
             draw();
         },
-        close() { inert = true; cancelAnimationFrame(frame); controller.abort(); resize.disconnect(); surface.stop(); tiles.replaceChildren(); },
+        close() { paper.close();inert = true; cancelAnimationFrame(frame); controller.abort(); resize.disconnect(); surface.stop(); tiles.replaceChildren(); },
     };
 }

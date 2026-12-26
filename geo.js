@@ -17,13 +17,13 @@ export function coordinates(input) {
 }
 
 const rad = Math.PI / 180;
-export function relative(a, b) {
+export function relative(a, b, withBearing=false) {
     const lat = a.lat * rad, other = b.lat * rad, dl = (b.lon - a.lon) * rad;
     const h = Math.sin((lat - other) / 2) ** 2 + Math.cos(lat) * Math.cos(other) * Math.sin(dl / 2) ** 2;
     const distance = Math.round(12742000 * Math.asin(Math.min(1, Math.sqrt(h))));
     const angle = Math.atan2(Math.sin(dl) * Math.cos(other),
         Math.cos(lat) * Math.sin(other) - Math.sin(lat) * Math.cos(other) * Math.cos(dl));
-    return { distance, direction: ['北','东北','东','东南','南','西南','西','西北'][(Math.round(angle / rad / 45) + 8) % 8] };
+    return { distance, ...(withBearing?{bearing:(angle/rad+360)%360}:{}), direction: ['北','东北','东','东南','南','西南','西','西北'][(Math.round(angle / rad / 45) + 8) % 8] };
 }
 
 export const meters = n => n < 1000 ? n + '米' : +(n / 1000).toFixed(1) + '公里';
@@ -76,7 +76,7 @@ function refused(before, word) {
     return /(?:不用|不需要|没必要|无需|不必|不想|不要|别|不打算|不再|不考虑|不愿意|不去|不找|不吃|不住|不买|不喝|不坐|拒绝|不用再)(?:去|再|找|吃|住|订|买|喝|看|坐|考虑|任何|附近的?|一家|了|什么|那家|这家|到){0,4}$/.test(before) ||
         (/(?:不|别)$/.test(before) && /^(?:吃饭|吃面|喝茶|买药|住店|过夜|看病|坐车|打车)$/.test(word));
 }
-function currentNeed(story) {
+export function currentNeed(story) {
     const recent = typeof story === 'string' ? [{mes:story,is_user:true}] : story;
     const players = recent.filter(m => m.is_user);
     const ignored = new Set();
@@ -117,9 +117,30 @@ function currentNeed(story) {
     return { ignored };
 }
 
+export const coordinateKey=p=>p.lat.toFixed(6)+','+p.lon.toFixed(6);
+
+function focusFor(story,places) {
+    const user=typeof story==='string'?story:story.findLast(m=>m.is_user&&!m.is_system)?.mes;
+    const text=String(user||'').slice(-1200).normalize('NFKC').toLowerCase();
+    if (!text) return;
+    const matches=[];
+    for(const p of places){
+        if(p.name.length<2) continue;
+        const i=text.lastIndexOf(p.name.toLowerCase());
+        if(i<0)continue;
+        const before=text.slice(Math.max(0,i-15),i);
+        if(/(?:不去|不想去|别去|没去|离开|走出|而不是|不要去|回忆起|不打算去|刚从|来自)$/.test(before))continue;
+        const destination=/(?:到|去|往|找|向|赶赴|靠近|寻找|送到)(?:了|那座|那家|附近的)?$/.test(before);
+        matches.push({p,i,destination});
+    }
+    matches.sort((a,b)=>Number(b.destination)-Number(a.destination)||b.i-a.i||b.p.name.length-a.p.name.length);
+    const first=matches[0]?.p;
+    if (first && matches.every(v=>v.p.name!==first.name || v.p===first || relative(first,v.p).distance<50)) return first;
+}
+
 export function selectNearby(point, places, radius, count, story = '') {
     const { kind:need, specific, ignored, avoid=[], compare } = currentNeed(story);
-    const all = places.filter(valid).map(p => ({ ...p, name: label(p.name, 34), ...relative(point, p) }))
+    const all = places.filter(valid).map(p => ({ ...p, name: label(p.name, 34), ...relative(point,p,true) }))
         .filter(p => p.name && !ignored.has(p.kind) && !avoid.some(re=>re.test(p.name+' '+(p.type??'')))
             && p.distance <= radius && p.distance > 3 && p.name !== point.name && !/^[\d -]+$/.test(p.name))
         .sort((a, b) => a.distance - b.distance);
@@ -133,6 +154,8 @@ export function selectNearby(point, places, radius, count, story = '') {
         categories.set(p.kind, (categories.get(p.kind) || 0) + 1);
         chosen.push(p);
     }
+    const focus=focusFor(story,all);
+    if (focus) { focus.focus=true;take(focus); }
     const targets=compare?2:1;
     if (specific) {
         for (const p of all) {
@@ -142,35 +165,158 @@ export function selectNearby(point, places, radius, count, story = '') {
     }
     for (const p of all) if (p.kind === need && (categories.get(need)??0)<targets) take(p);
     for (const p of all) if (!categories.has(p.kind)) take(p);
+    const angles=new Set(chosen.map(p=>p.direction));
+    for (const p of all) if(!angles.has(p.direction)) {
+        const before=chosen.length;
+        take(p);
+        if(chosen.length>before)angles.add(p.direction);
+    }
     for (const p of all) take(p);
     return chosen;
 }
 
-export function summary(point, places, budget = 240, environment = []) {
-    if (!valid(point)) return '';
-    const name = label(point.name, 36) || pointName(point);
-    const area = label(point.area, 32);
-    const detail=label(point.detail,12);
-    let result = '【剧情地理背景 · 仅供参考，距离为直线】\n当前位置：' + name;
-    if (detail) result+=' · '+detail+'（按车站定位）';
-    if (area && result.length+area.length+2+(places.length?48:0)<=budget) result+='（'+area+'）';
-    // Reserve room for at least one nearby place even at the smallest budget.
-    const allowance = Math.min(96, budget-result.length-(places.length?48:0));
-    const facts=[];
-    for(const fact of environment){
-        const text=label(fact?.text,38);
-        if (!text) continue;
-        const line='\n地理环境：'+[...facts,text].join('，');
-        if(line.length<=allowance)facts.push(text);
-        if(facts.length===4)break;
+export function featureGroup(kind) {
+    if (['water','watercourse','waterLabel'].includes(kind))return 'infoWater';
+    if (['bridge','artery','road','rail','main','air'].includes(kind))return 'infoRoads';
+    if (['peak','terrain'].includes(kind))return 'infoTerrain';
+    return 'infoLand';
+}
+
+export function relationText(link,options={}) {
+    if(!link)return '';
+    const parts=[];
+    if(link.water && options.infoWater!==false)parts.push('直线跨'+label(link.water,18));
+    if(options.infoRoads!==false) {
+        if(link.rail)parts.push('直线与铁路平面相交');
+        if(link.motorway)parts.push('直线与高速公路平面相交');
+        if(link.bridge && options.infoWater!==false) {
+            const b=link.bridge;
+            parts.push('附近'+label(b.name,19)+'在'+label(b.direction,2)+'约'+meters(b.distance));
+        }
     }
-    if(facts.length)result+='\n地理环境：'+facts.join('，');
-    const caution='。附近有通行阻隔风险，需核实过街或跨越路线。';
-    if(environment.some(f=>f?.caution && facts.includes(label(f.text,38))) &&
-        result.length+caution.length+48<=budget) result+=caution;
-    for (const p of places) {
-        const line = '\n' + p.direction + '约' + meters(p.distance) + ' · ' + label(p.name, 32) + '（' + label(p.kind, 3) + '）';
-        if (result.length + line.length <= budget) result += line;
+    return parts.length?parts.join('，')+'，通行须核实':'';
+}
+
+function geomText(f,compact=false) {
+    if(!f.name) return label(f.text,38);
+    const where=f.inside?'在':f.distance<15?'近旁':label(f.direction,2)+'约'+meters(f.distance);
+    const unit=f.kind==='watercourse'?'水道线':f.kind==='waterLabel'||f.kind==='locality'?'标注点':
+        f.kind==='water'&&!f.inside?'水边':'';
+    const axis=!compact && f.axis?'（局部'+label(f.axis,8)+'走向）':'';
+    const height=Number.isFinite(f.height)?'（峰顶海拔'+Math.round(f.height)+'米）':'';
+    return where+label(f.name,22)+unit+height+axis;
+}
+
+// A facing is only a conditional frame of reference. Neither the user's
+// device heading nor the route taken can be deduced from a displacement.
+function compass(p) {
+    if(p.direction?.length!==1||!Number.isFinite(p.bearing))return label(p.direction,2);
+    return Math.abs(p.bearing-Math.round(p.bearing/90)*90)<=7.5?'近正'+p.direction:p.direction;
+}
+export function sideOfGoal(goal,p) {
+    if(!Number.isFinite(goal?.bearing)||!Number.isFinite(p.bearing))return '';
+    const index=(Math.round((p.bearing-goal.bearing)/45)+8)%8;
+    return ['前','右前','右','右后','后','左后','左','左前'][index];
+}
+
+export function summary(point,places,budget=240,environment=[],options={}) {
+    if(!valid(point))return '';
+    const name=label(point.name,36)||pointName(point);
+    const region=[point.region,point.city].filter((s,i,a)=>s&&a.indexOf(s)===i).join(' · ');
+    const area=label(point.area||region,34).replaceAll(' · ','/'),detail=label(point.detail,12);
+    const headers='【剧情地理背景 · 直线距离，视野和路线待核】';
+    const base='\n当前位置：'+name+(detail?' · '+detail+'（按车站定位）':'');
+    const areas=area && area!=='坐标'?'（'+area+'）':'';
+    const desc=p=>label(p.name,32)+'（'+label(p.kind,5)+'）';
+    const poi=p=>'\n'+label(p.direction,2)+'约'+meters(p.distance)+' · '+desc(p);
+    const opts=options.sendEnvironment===false?{...options,links:null,relief:null}:options;
+    const facts=opts.sendEnvironment===false?[]:environment.filter(f=>opts[featureGroup(f.kind)]!==false);
+    const getLink=p=>valid(p)?opts.links?.[coordinateKey(p)]:null;
+    const focus=places.find(p=>p.focus);
+    const pick=focus||places[0];
+    const selected=[];
+    const peak=focus && facts.find(f=>f.kind==='peak' && f.name===focus.name && Number.isFinite(f.height)
+        && Math.abs(f.distance-focus.distance)<80 && (f.direction===focus.direction || f.distance<30));
+    const extra=p=>relationText(getLink(p),opts);
+    const repeats=places.reduce((count,p)=>{
+        const note=extra(p);
+        if(note)count.set(note,(count.get(note)||0)+1);
+        return count;
+    },new Map());
+    const describeLink=text=>repeats.get(text)>1?'多处地点的'+text:text;
+    const emitted=new Set();
+    const terrain=opts.infoTerrain!==false?opts.relief:null;
+    const height=p=>{
+        if(!terrain)return '';
+        const delta=getLink(p)?.rise;
+        return Number.isFinite(delta)&&Math.abs(delta)>=25?'，地表比此处'+(delta>0?'高':'低')+'约'+Math.abs(delta)+'米':'';
+    };
+    let main='',relation='';
+    if(pick) {
+        const lead=focus?'\n目标方位：'+label(pick.name,30)+'，'+compass(pick)+'约'+meters(pick.distance):poi(pick);
+        main=lead;
+        relation=extra(pick);
+    }
+    // At the smallest setting protect the point, its direction and the water
+    // crossing before adding district context or decorative features.
+    const crossing=relation?'\n'+describeLink(relation):'';
+    let result=headers+base;
+    if (result.length+main.length+crossing.length>budget)result='【地图 · 直线】'+base;
+    const append=line=>{if(!line||result.length+line.length>budget)return false;result+=line;return true;};
+    if(result.length+areas.length+main.length+crossing.length<=budget)append(areas);
+    if (pick) {
+        const top=peak?'，峰顶标高'+peak.height+'米':'';
+        const delta=height(pick);
+        if(!append(main+top+delta)&&!append(main+top))append(main);
+        if(crossing) {
+            if(append(crossing))emitted.add(relation);
+            else append('\n直线可能有阻隔，通行须核实');
+        }
+    }
+    if (terrain?.text && !append('\n'+(terrain.stale?'前次采样：':'')+label(terrain.text,68).replaceAll(',','，')) && Number.isFinite(terrain.center))
+        append('\n'+(terrain.stale?'前次采样：':'')+'地表海拔约'+terrain.center+'米');
+    const priority={watercourse:0,peak:1,waterLabel:2,water:3,area:3,land:4,artery:5,road:6,rail:6,main:7,bridge:8,park:9,locality:10,district:11};
+    const sorted=facts.slice().sort((a,b)=>{
+        const score=f=>f.inside?-1:priority[f.kind]??5;
+        return score(a)-score(b)||(a.distance||0)-(b.distance||0);
+    });
+    const names=new Set();
+    const reserve=places.length>1?Math.min(focus?55:38,Math.max(0,budget-result.length-38)):0;
+    const room=Math.min(106,budget-result.length-reserve);
+    let caution=false;
+    for(const f of sorted) {
+        if(!f.text || f.name&&names.has(f.name))continue;
+        if (focus && f.name===focus.name)continue;
+        if (f.kind==='bridge' && relation && getLink(pick)?.bridge)continue;
+        const risk=!relation&&(caution||f.caution);
+        const cautionText=risk?'。通行须核实':'';
+        for(const compact of [false,true]){
+            let fact=geomText(f,compact);
+            if(relation && opts.infoWater!==false && f.kind==='watercourse' && f.name===getLink(pick)?.water){
+                if(!f.axis)continue;
+                fact=label(f.name,22)+'局部'+label(f.axis,8)+'走向';
+            }
+            if(relation && getLink(pick)?.water && f.kind==='water' && !f.inside && /^(河流|运河|溪流)$/.test(f.name))
+                fact='最近水边约'+meters(f.distance);
+            const line='\n地理环境：'+[...selected,fact].join('，')+cautionText;
+            if(line.length>room)continue;
+            selected.push(fact);names.add(f.name);caution=risk;break;
+        }
+        if(selected.length>=5)break;
+    }
+    if(selected.length)append('\n地理环境：'+selected.join('，')+(caution?'。通行须核实':''));
+    let oriented=false;
+    for(const p of places) {
+        if(p===pick || (relation && opts.infoRoads!==false && getLink(pick)?.bridge?.name===p.name))continue;
+        const raw=extra(p), note=emitted.has(raw)?'':describeLink(raw);
+        const line=poi(p);
+        const side=focus && sideOfGoal(focus,p);
+        if(side && !oriented && !note) {
+            oriented=append('\n面向目标时，'+side+'方'+label(p.name,30)+'（'+label(p.direction,2)+'约'+meters(p.distance)+'，仅作参照）');
+            if(oriented)continue;
+        }
+        if(append(line+height(p)+(note?'，'+note:''))) {if(note)emitted.add(raw);}
+        else if(!note)append(line);
     }
     return result;
 }
