@@ -7,12 +7,12 @@ const tags = ['amenity', 'shop', 'tourism', 'leisure', 'historic', 'natural', 'w
 export function createProvider(request = fetch, base = 'https://photon.komoot.io/') {
     const cache = new Map();
     let nextRequest = 0;
-    async function query(path, params, signal, nearby = false) {
+    async function query(path, params, signal, nearby = false, force = false) {
         const url = new URL(path, base);
         for (const [key,value] of Object.entries(params)) url.searchParams.set(key, value);
         if (nearby) for (const tag of tags) url.searchParams.append('osm_tag', tag);
         const cached = cache.get(url.href);
-        if (cached?.until > Date.now()) return cached.points;
+        if (!force && cached?.until > Date.now()) return cached.points;
         const delay = nextRequest - Date.now();
         if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
         signal.throwIfAborted();
@@ -41,12 +41,12 @@ export function createProvider(request = fetch, base = 'https://photon.komoot.io
         search(name, signal) {
             return query('api/', { q: lookupName(label(name)), limit: 8 }, signal);
         },
-        async nearby(point, radius, signal) {
+        async nearby(point, radius, signal, { force = false } = {}) {
             if (!valid(point)) throw new Error('坐标超出地图范围');
             const pos = { lat: point.lat.toFixed(6), lon: point.lon.toFixed(6) };
-            const all = await query('reverse', { ...pos, radius: radius / 1000, limit: 80 }, signal, true);
+            const all = await query('reverse', { ...pos, radius: radius / 1000, limit: 80 }, signal, true, force);
             return all.filter(p => relative(point, p).distance <= radius)
-                .map(({name, lat, lon, kind}) => ({ name, lat, lon, kind }));
+                .map(({name, lat, lon, kind, type}) => ({ name, lat, lon, kind, type }));
         },
         async reverse(point, signal) {
             const places = await query('reverse', { lat: point.lat.toFixed(6), lon:point.lon.toFixed(6), radius: 0.15, limit: 1 }, signal);

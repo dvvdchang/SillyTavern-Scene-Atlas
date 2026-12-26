@@ -45,13 +45,15 @@ function panel() {
     '<aside><section class="current"><div class="row"><span class="descriptor">' + svg('pin') + '<span class="source">当前位置</span></span>' +
     '<label class="switch"><input type="checkbox" data-setting="locked"><i></i>锁定</label></div>' +
     '<h2 class="name"></h2><p class="address"></p>' +
-    '<div class="notice" role="status" hidden></div></section>' +
+    '<div class="notice" role="status" hidden></div><button class="keep" hidden>仍在原地</button></section>' +
     '<div class="row tabs"><button class="places active">附近<span></span></button><button class="preview">模型背景</button>' +
     icon('refresh','refresh','刷新周边') + '</div><section class="list"></section>' +
     '<section class="summary" hidden><pre></pre><small></small></section>' +
     '<footer><select class="range" aria-label="附近范围" data-setting="radius"></select><button class="scan">' + svg('compass') + '识别剧情</button></footer></aside></main>' +
     '<section class="prefs" hidden><h3>本聊天设置</h3><label class="switch"><input type="checkbox" data-setting="auto"><i></i>自动识别剧情位置</label>' +
     '<small>本地匹配位置变量、中文位置栏和到达语句。遇到同名或远距离跳转，等待你选点。锁定时暂停跟随。</small>' +
+    '<label class="switch"><input type="checkbox" data-setting="assist"><i></i>本机 Ollama 辅助定位</label>' +
+    '<small>规则没认出移动时，将一句剧情交给本机 qwen3.5:4b，最多等 12 秒。地名仍需在线查图。换聊天或刷新后自动关闭。</small>' +
     '<label>附近地点上限<select data-setting="count"></select></label>' +
     '<label>背景字数上限<select data-setting="budget"></select></label>' +
     '<small>设置和最近的定位记录随聊天保存。附近数据为地图服务返回的样本，距离不代表实际路线。</small>' +
@@ -130,7 +132,7 @@ export function activate() {
     }
     function paint(data) {
         model = data;
-        for (const b of buttons) b.lastElementChild.textContent = '行迹 · 剧情地图' + (data.enabled && data.results.length ? '（待选点）' : '');
+        for (const b of buttons) b.lastElementChild.textContent = '行迹 · 剧情地图' + (data.enabled && (data.awaiting || data.results.length) && !data.searching ? '（待选点）' : '');
         if (!data.enabled) reset();
         $('.chat').textContent = data.title;
         $('.tune').disabled = !data.enabled;
@@ -145,21 +147,24 @@ export function activate() {
             if (field.type === 'checkbox') field.checked = value;
             else field.value = value;
         }
-        setting('locked').disabled = !data.point && !data.locked;
+        setting('locked').disabled = !data.point || Boolean(data.awaiting);
+        setting('assist').disabled = !data.auto;
         const p = data.point;
-        $('.source').textContent = p ? '当前位置 · ' + data.source : '当前位置';
-        $('.name').textContent = p?.name || '还没定位';
-        $('.address').textContent = p ? p.area || pointName(p) : '搜索地名、点击地图，或从最近剧情识别。';
+        $('.source').textContent = data.awaiting ? '待确认位置' : p ? '当前位置 · ' + data.source : '当前位置';
+        $('.name').textContent = data.awaiting || p?.name || '还没定位';
+        $('.address').textContent = data.awaiting ? (p ? '上次定位在' + p.name + '，已暂停发送旧背景。' : '确认前不发送地图背景。') :
+            p ? p.area || pointName(p) : '搜索地名、点击地图，或从最近剧情识别。';
+        $('.keep').hidden = !data.awaiting || !p;
         $('.notice').textContent = data.status || (data.failed ? '周边数据未就绪，请刷新。' : '');
         $('.notice').hidden = !$('.notice').textContent;
-        $('.refresh').disabled = !p || data.searching;
+        $('.refresh').disabled = !p || data.searching || Boolean(data.awaiting);
         $('.scan').disabled = data.locked || !data.auto || data.searching;
         $('.scan').title = data.locked ? '解除锁定后可识别剧情' : !data.auto ? '请在设置中开启自动定位' : '查看最近六条消息';
         $('.center').disabled = !p;
         $('.places span').textContent = ' ' + data.selected.length;
         const list = $('.list');
         list.replaceChildren();
-        if (!data.selected.length) list.append(node('p',data.searching ? '正在查询地图…' : !p ? '定位后，这里会列出附近地点。' : data.failed ? '暂无可用周边数据' : '没有合适的地点，可扩大范围。','empty'));
+        if (!data.selected.length) list.append(node('p',data.searching ? '正在查询地图…' : data.awaiting ? '请在地图上确认位置，或重新识别剧情。' : !p ? '定位后，这里会列出附近地点。' : data.failed ? '暂无可用周边数据' : '没有合适的地点，可扩大范围。','empty'));
         data.selected.forEach((place, i) => {
             const btn = node('button','','place');
             const desc = node('span','');
@@ -212,6 +217,7 @@ export function activate() {
     };
     $('.cancel').onclick = () => { draft = null; paint(model); };
     $('.start').onclick = () => app.set('enabled',true);
+    $('.keep').onclick = () => { draft = null; app.keepPrevious(); };
     $('.close').onclick = () => dialog.close();
     dialog.onclose = () => { reset(); layout(); };
     dialog.oncancel = e => {

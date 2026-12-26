@@ -50,18 +50,49 @@ export function featurePoint(f) {
 }
 
 const interests = [
-    ['医疗', /伤口|受伤|流血|医院|急救|看病|买药|药店|诊所/],
-    ['餐饮', /吃饭|饿|餐馆|喝茶|喝咖啡|吃点|午饭|早餐|晚饭|晚餐|美食/],
+    ['医疗', /伤口|受伤|流血|医院|急救|看病|买药|药店|药房|诊所/],
+    ['餐饮', /吃饭|饿|餐馆|饭店|面馆|咖啡|喝茶|吃点|午饭|早餐|晚饭|晚餐|美食/],
     ['交通', /赶车|地铁|坐车|乘车|车站|公交|火车|打车|渡口/],
     ['住宿', /住店|过夜|旅馆|酒店|住宿|投宿/],
     ['商店', /购物|买东西|超市|便利店|商场|补给/],
     ['自然', /散步|公园|郊游|踏青|河边|海边/],
 ];
 
+const preciseNeeds = [
+    [/买药|药店|药房/, /药局|药店|药房|pharmacy/i],
+    [/看病|医院|诊所/, /医院|诊所|hospital|clinic/i],
+    [/咖啡/, /咖啡|cafe|coffee/i],
+    [/面馆|吃面/, /面馆|面店|拉面|面庄/],
+];
+function currentNeed(story) {
+    const recent = typeof story === 'string' ? [{mes:story,is_user:true}] : story;
+    const players = recent.filter(m => m.is_user);
+    const ignored = new Set();
+    for (const m of (players.length ? players : recent).slice().reverse()) {
+        const parts = String(m.mes ?? '').slice(-300).split(/[，。；！？,;!?\n]|但是|改为|而是|还是想/);
+        let preferred;
+        for (const part of parts.reverse()) {
+            const matches = interests.map(([kind,re])=>({kind,hit:part.match(re)}))
+                .filter(x=>x.hit).sort((a,b)=>b.hit.index-a.hit.index);
+            for (const {kind,hit} of matches) {
+                if (ignored.has(kind) || preferred?.kind === kind) continue;
+                const before = part.slice(0, hit.index);
+                if (/(?:不需要|不用|不必|不去|不想|不要|不打算|别去|没必要|无需|不再|不|没).{0,5}$/.test(before)) {
+                    ignored.add(kind);
+                    continue;
+                }
+                preferred ??= {kind, ignored, specific:preciseNeeds.find(([re])=>re.test(part))?.[1]};
+            }
+        }
+        if (preferred) return preferred;
+    }
+    return { ignored };
+}
+
 export function selectNearby(point, places, radius, count, story = '') {
-    const need = interests.find(([, re]) => re.test(story))?.[0];
+    const { kind:need, specific, ignored } = currentNeed(story);
     const all = places.filter(valid).map(p => ({ ...p, name: label(p.name, 34), ...relative(point, p) }))
-        .filter(p => p.name && p.distance <= radius && p.distance > 3 && p.name !== point.name && !/^[\d -]+$/.test(p.name))
+        .filter(p => p.name && !ignored.has(p.kind) && p.distance <= radius && p.distance > 3 && p.name !== point.name && !/^[\d -]+$/.test(p.name))
         .sort((a, b) => a.distance - b.distance);
     const used = new Set(), categories = new Map(), chosen = [];
     const origin = point.name?.replace(/(?:火车站|车站|站|駅)$/, '');
@@ -72,6 +103,10 @@ export function selectNearby(point, places, radius, count, story = '') {
         used.add(key);
         categories.set(p.kind, (categories.get(p.kind) || 0) + 1);
         chosen.push(p);
+    }
+    if (specific) {
+        const match = all.find(p=>p.kind===need && specific.test(p.name+' '+(p.type??'')));
+        if (match) take(match);
     }
     for (const p of all) if (p.kind === need && !categories.has(need)) take(p);
     for (const p of all) if (!categories.has(p.kind)) take(p);
