@@ -2,8 +2,17 @@
 export function host() {
     const hooks = new Map();
     const events = ['CHAT_CHANGED','APP_READY','MESSAGE_SENT','MESSAGE_RECEIVED','MESSAGE_SWIPED','MESSAGE_UPDATED',
-        'MESSAGE_EDITED','MESSAGE_DELETED','GENERATION_STOPPED','GENERATION_AFTER_COMMANDS'];
+        'MESSAGE_EDITED','MESSAGE_DELETED','GENERATION_STOPPED','GENERATION_AFTER_COMMANDS',
+        'GENERATION_ENDED','CHAT_COMPLETION_PROMPT_READY'];
+    const formatters = [];
     const ctx = {
+        mainApi: 'openai',
+        messageFormatter: {
+            stage:{BEFORE_REGEX:'beforeRegex'},
+            addHook(fn,options) { if (options.stage === 'beforeRegex') formatters.push(fn); },
+            render(text,meta={}) { return formatters.reduce((value,fn)=>fn(value,meta),text); },
+            count:()=>formatters.length,
+        },
         eventSource: {
             on(key, fn) { if (!hooks.has(key)) hooks.set(key, new Set()); hooks.get(key).add(fn); },
             removeListener(key, fn) { hooks.get(key)?.delete(fn); },

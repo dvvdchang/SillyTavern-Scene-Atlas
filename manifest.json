@@ -4,7 +4,7 @@
   "js": "index.js",
   "author": "dvvdchang",
   "homePage": "https://github.com/dvvdchang/SillyTavern-Scene-Atlas",
-  "version": "0.2.1",
+  "version": "0.5.0",
   "minimum_client_version": "1.19.0",
   "auto_update": false,
   "hooks": {

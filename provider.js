@@ -1,10 +1,10 @@
 import { featurePoint, relative, valid, pointName, label } from './geo.js';
-import { lookupName } from './locate.js';
+import { searchParams } from './places.js';
 
 const tags = ['amenity', 'shop', 'tourism', 'leisure', 'historic', 'natural', 'waterway',
     'railway:station', 'highway:bus_stop', 'aeroway:aerodrome'];
 
-export function createProvider(request = fetch, base = 'https://photon.komoot.io/') {
+export function createProvider(request = fetch, base = 'https://photon.komoot.io/', environment) {
     const cache = new Map();
     let nextRequest = 0;
     async function query(path, params, signal, nearby = false, force = false) {
@@ -38,22 +38,23 @@ export function createProvider(request = fetch, base = 'https://photon.komoot.io
     }
 
     return {
-        search(name, signal) {
-            return query('api/', { q: lookupName(label(name)), limit: 8 }, signal);
+        search(name, signal, origin) {
+            return query('api/', searchParams(label(name),origin), signal);
         },
+        environment:environment?.get,
         async nearby(point, radius, signal, { force = false } = {}) {
             if (!valid(point)) throw new Error('坐标超出地图范围');
             const pos = { lat: point.lat.toFixed(6), lon: point.lon.toFixed(6) };
             const all = await query('reverse', { ...pos, radius: radius / 1000, limit: 80 }, signal, true, force);
             return all.filter(p => relative(point, p).distance <= radius)
-                .map(({name, lat, lon, kind, type}) => ({ name, lat, lon, kind, type }));
+                .map(({name, lat, lon, kind, type, city, region}) => ({ name, lat, lon, kind, type, city, region }));
         },
         async reverse(point, signal) {
             const places = await query('reverse', { lat: point.lat.toFixed(6), lon:point.lon.toFixed(6), radius: 0.15, limit: 1 }, signal);
             const p = places[0];
-            if (p && relative(point, p).distance <= 150) return { ...point, name: p.name + '附近', area: p.area };
+            if (p && relative(point, p).distance <= 150) return { ...point, name: p.name + '附近', area: p.area, city:p.city, region:p.region };
             return { ...point, name: pointName(point) };
         },
-        clear() { cache.clear(); },
+        clear() { cache.clear(); environment?.clear(); },
     };
 }
