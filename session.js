@@ -1,5 +1,5 @@
 import { clamp, label, pointName, selectNearby, summary, valid, coordinates } from './geo.js';
-import { detect, rankMatches, messagePlace, variablePlace, motionFragment, inferLocal } from './locate.js';
+import { detect, rankMatches, messagePlace, variablePlace } from './locate.js';
 
 export const KEY = 'scene_atlas_v1';
 const DEFAULTS = { enabled: false, locked: false, auto: true, radius: 500, count: 6, budget: 240, trail: [] };
@@ -32,9 +32,9 @@ function anchor(chat, i = chat.length - 1) {
 const matches = (chat, a) => a && anchor(chat, a.i).mark === a.mark;
 const shortPoint = p => ({ lat: p.lat, lon: p.lon, name: label(p.name) || pointName(p), area: label(p.area, 80) });
 
-export function session(context, provider, paint, infer = inferLocal) {
+export function session(context, provider, paint) {
     let id = '', storage, state, active, task, status = '', results = [], pending = '', disposed = false;
-    let searching = false, assist = false;
+    let searching = false;
     const hooks = [];
     let previousVariable = '';
     const live = () => {
@@ -61,9 +61,9 @@ export function session(context, provider, paint, infer = inferLocal) {
         const point = last?.point;
         const story = ctx.chat?.slice(-3).filter(m => !m.is_system) ?? [];
         const selected = enabled && !awaiting && point && Array.isArray(last.places) ? selectNearby(point, last.places, state.radius, state.count, story) : [];
-        const background = enabled && !awaiting && !active?.inferring && point ? summary(point, selected, state.budget) : '';
+        const background = enabled && !awaiting && point ? summary(point, selected, state.budget) : '';
         prompt(background);
-        paint({ ...state, available, enabled, point, selected, background, status, results, pending, searching, awaiting, assist,
+        paint({ ...state, available, enabled, point, selected, background, status, results, pending, searching, awaiting,
             source: last?.source, failed: last?.failed, title: available ? String(ctx.name2 || '当前聊天') : '请先打开聊天' });
     }
 
@@ -82,7 +82,6 @@ export function session(context, provider, paint, infer = inferLocal) {
     }
     function load() {
         cancel();
-        assist = false;
         prompt('');
         provider.clear();
         const ctx = context();
@@ -192,17 +191,6 @@ export function session(context, provider, paint, infer = inferLocal) {
         }
     }
 
-    async function consultLocal(fragment, a, isUser) {
-        const job = start({ ...a, automatic:true, inferring:true }, '本机模型正在识别位置…');
-        try {
-            const name = await infer(fragment, isUser, job.signal);
-            if (!job.valid()) return;
-            if (!name || name === row()?.point?.name) return finish(job, '');
-            return search(name, true, { ...a, automatic:true, query:name, source:'本机模型' });
-        } catch {
-            finish(job, '本机模型不可用，继续使用本地规则。请检查 Ollama 和 qwen3.5:4b。');
-        }
-    }
     function follow(i, force = false, supplied = '') {
         if (!ready()) return;
         const chat = context().chat;
@@ -218,10 +206,6 @@ export function session(context, provider, paint, infer = inferLocal) {
         previousVariable = chatValue;
         if (!force && previous?.i === i && previous.mark === a.mark && (!field || previous.source === '手动')) return;
         const name = field || detect(chat[i], context().name1);
-        if (!name && assist && !searching && !previous?.awaiting) {
-            const fragment = motionFragment(chat[i]);
-            if (fragment) return consultLocal(fragment, a, !!chat[i].is_user);
-        }
         if (!name || (previous?.point?.name === name && !previous.failed)) return;
         if (active?.query === name && active.i === a.i && active.mark === a.mark) return;
         if (!force && previous?.awaiting === name && previous.i === i && previous.mark === a.mark) return;
@@ -233,7 +217,7 @@ export function session(context, provider, paint, infer = inferLocal) {
         const field = messagePlace(chat.at(-1)) || variablePlace(storage.variables);
         if (field) return follow(chat.length - 1, true, field);
         for (let i = chat.length - 1; i >= Math.max(0, chat.length - 6); i--) {
-            if (messagePlace(chat[i]) || detect(chat[i], name1) || (assist && motionFragment(chat[i]))) return follow(i, true);
+            if (messagePlace(chat[i]) || detect(chat[i], name1)) return follow(i, true);
         }
         cancel();
         status = '最近对话没有明确位置，请搜索地名或点地图';
@@ -262,14 +246,6 @@ export function session(context, provider, paint, infer = inferLocal) {
         write(anchor(context().chat), last.point, '手动', last.places, last.failed);
     }
     function set(key, value) {
-        // Never enable loopback requests from a shared chat file or stored metadata.
-        if (key === 'assist') {
-            if (!live() || !state.enabled || !state.auto) return;
-            assist = value === true;
-            if (!assist && active?.inferring) cancel();
-            render();
-            return;
-        }
         if (!live() || !['enabled','locked','auto','radius','count','budget'].includes(key)) return;
         if (key !== 'enabled' && key !== 'auto' && !state.enabled) return;
         if (key === 'locked') {
@@ -280,7 +256,6 @@ export function session(context, provider, paint, infer = inferLocal) {
         if (['enabled','auto','locked','radius'].includes(key)) cancel();
         state[key] = value;
         state = stateFor({ chatMetadata: { [KEY]: state } });
-        if (!state.enabled || !state.auto) assist = false;
         if (!state.enabled) provider.clear();
         save();
         render();
@@ -316,9 +291,7 @@ export function session(context, provider, paint, infer = inferLocal) {
         // Bound additional wait on the user's send. Late results apply on the next turn.
         if (update) {
             let timer;
-            // A cold local runner can take several seconds. A normal map lookup remains bounded at 1.8 s.
-            const waitMs = active?.inferring ? 12000 : 1800;
-            try { await Promise.race([update, new Promise(resolve => { timer = setTimeout(resolve, waitMs); })]); }
+            try { await Promise.race([update, new Promise(resolve => { timer = setTimeout(resolve, 1800); })]); }
             finally { clearTimeout(timer); }
         }
     });

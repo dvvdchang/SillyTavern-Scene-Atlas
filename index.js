@@ -51,9 +51,7 @@ function panel() {
     '<section class="summary" hidden><pre></pre><small></small></section>' +
     '<footer><select class="range" aria-label="附近范围" data-setting="radius"></select><button class="scan">' + svg('compass') + '识别剧情</button></footer></aside></main>' +
     '<section class="prefs" hidden><h3>本聊天设置</h3><label class="switch"><input type="checkbox" data-setting="auto"><i></i>自动识别剧情位置</label>' +
-    '<small>本地匹配位置变量、中文位置栏和到达语句。遇到同名或远距离跳转，等待你选点。锁定时暂停跟随。</small>' +
-    '<label class="switch"><input type="checkbox" data-setting="assist"><i></i>本机 Ollama 辅助定位</label>' +
-    '<small>规则没认出移动时，将一句剧情交给本机 qwen3.5:4b，最多等 12 秒。地名仍需在线查图。换聊天或刷新后自动关闭。</small>' +
+    '<small>直接从正文、位置栏和已有变量识别地点，无需额外模型。遇到同名或远距离跳转时，请手动确认。</small>' +
     '<label>附近地点上限<select data-setting="count"></select></label>' +
     '<label>背景字数上限<select data-setting="budget"></select></label>' +
     '<small>设置和最近的定位记录随聊天保存。附近数据为地图服务返回的样本，距离不代表实际路线。</small>' +
@@ -148,7 +146,6 @@ export function activate() {
             else field.value = value;
         }
         setting('locked').disabled = !data.point || Boolean(data.awaiting);
-        setting('assist').disabled = !data.auto;
         const p = data.point;
         $('.source').textContent = data.awaiting ? '待确认位置' : p ? '当前位置 · ' + data.source : '当前位置';
         $('.name').textContent = data.awaiting || p?.name || '还没定位';

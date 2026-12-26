@@ -36,6 +36,10 @@ function visibleText(message) {
         .slice(-6000).replace(/[“「『"][^”」』"\n]*[”」』"]/g, ' ');
 }
 
+// Carry the subject only across an explicit arrival or luggage action, not arbitrary narrative.
+const arrivalLead = /^(玩家|我们|咱们|你们|你|我)(?:刚刚|刚|已经|才)?(?:下了?车|下了?船|下了?飞机|出了?站|拿起行李|背起背包)$/;
+const carried = /^(?:背着(?:背包|书包|行囊|包)|(?:拖|拎|提|拉|带)着(?:行李箱|行李|箱子|背包|包))\s*/;
+
 export function detect(message, playerName = '') {
     if (!message || message.is_system) return '';
     const visible = visibleText(message);
@@ -47,16 +51,23 @@ export function detect(message, playerName = '') {
     const clauses = text.replace(/[^。！？!?\n；;]*[?？]/g, '').split(/[。！？!?\n；;]+/).reverse();
     for (const clause of clauses) {
         // A subsequent plan must not negate a completed arrival in an earlier part.
-        const pieces = clause.split(/[，,]/);
+        const pieces = clause.split(/[，,]/).map(s => {
+            const piece = s.trim().replace(/^[*（(]+|[*）)]+$/g, '');
+            return playerName && piece.startsWith(playerName) ? '玩家' + piece.slice(playerName.length) : piece;
+        });
         const stop = pieces.findIndex(piece => hypothetical.test(piece));
-        for (let piece of pieces.slice(0,stop < 0 ? pieces.length : stop).reverse()) {
-            piece = piece.trim().replace(/^[*（(]+|[*）)]+$/g, '');
-            if (playerName && piece.startsWith(playerName)) piece = '玩家' + piece.slice(playerName.length);
+        for (let i = (stop < 0 ? pieces.length : stop) - 1; i >= 0; i--) {
+            let piece = pieces[i];
+            if (i && !/^(?:玩家|我们|咱们|你们|你|我)/.test(piece)) {
+                const subject = pieces[i - 1].match(arrivalLead)?.[1];
+                if (subject) piece = subject + piece;
+            }
             if (message.is_user && /^你/.test(piece)) continue;
             if (message.is_user === false && /^我/.test(piece)) continue;
-            const action = piece.replace(/^(?:玩家|我们|咱们|你们|你|我)(?:终于|已经|刚刚|刚|现在|目前|此刻|顺利|总算|又|也|已|正){0,3}/,'');
-            if (action === piece) continue;
-            const match = action.match(/^(?:抵达了?|到达了?|来到了?|走到了?|到了|走出(?:了)?|走进(?:了)?|回到(?:了)?|身处|位于|站在|置身于|正在|在)(.{2,40})$/)
+            const rest = piece.replace(/^(?:玩家|我们|咱们|你们|你|我)(?:终于|已经|刚刚|刚|现在|目前|此刻|顺利|总算|又|也|已|正){0,3}/,'');
+            if (rest === piece) continue;
+            const action = rest.replace(carried, '').replace(/^(?:缓步|快步|径直|大步|终于|随后)/, '');
+            const match = action.match(/^(?:抵达了?|到达了?|来到了?|走到了?|到了|(?:走出|走进|踏进|踏入|步入|跨进|进入|回到)了?|身处|位于|站在|置身于|正在|在)(.{2,40})$/)
                 || action.match(/^到(.{2,30})了$/);
             const from = action.match(/^从(.{2,30}?)(?:走了?出来|出来了?|出站了?)$/);
             if (!match && !from) continue;
@@ -66,36 +77,6 @@ export function detect(message, playerName = '') {
         }
     }
     return '';
-}
-
-// Ask only about an unresolved movement by the player, never the whole chat.
-export function motionFragment(message) {
-    if (!message || message.is_system) return '';
-    const who = message.is_user ? /我|咱们/ : /你/;
-    return visibleText(message).split(/[。！!；;\n]/).reverse().map(s=>s.trim()).find(s =>
-        s.length <= 180 && who.test(s) && !hypothetical.test(s) && !/[<>?？]|未到|别去|还在|前往|想要|不曾|打听|尚未/.test(s) &&
-        /下了?车|下了?船|踏入|踏进|步入|走出|抵达|来到|下了?飞机|钻出|跨进|落地|到站|驶入|踏上|穿过/.test(s)) || '';
-}
-
-export async function inferLocal(fragment, isUser, signal, request = fetch) {
-    const response = await request('http://127.0.0.1:11434/api/chat', {
-        method:'POST', credentials:'omit', referrerPolicy:'no-referrer', redirect:'error',
-        signal: AbortSignal.any([signal, AbortSignal.timeout(12000)]),
-        headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({
-            model:'qwen3.5:4b', stream:false, think:false, keep_alive:'2m',
-            options:{temperature:0,num_predict:48,num_ctx:8192},
-            format:{type:'object',properties:{place:{type:'string'}},required:['place']},
-            messages:[
-                {role:'system',content:'只提取玩家已经到达的当前地点。玩家用“'+(isUser?'我':'你')+'”指代。从原文逐字截取一个完整地名，不含方位、动作或说明。其他人、途中、计划、回忆、否定、地点不明都返回空字符串。只输出 JSON 对象，字段 place。'},
-                {role:'user',content:fragment},
-            ],
-        }),
-    });
-    if (!response.ok) throw new Error('Ollama '+response.status);
-    const answer = JSON.parse((await response.json()).message.content);
-    const name = candidate(answer.place);
-    return name && name.length <= 20 && fragment.includes(name) && !/踏入|踏进|步入|跨进|穿过|落地|下车|下船|钻出|走出|驶入/.test(name) ? name : '';
 }
 
 const aliases = new Map([
