@@ -6,6 +6,8 @@ import { referenceSpec, resolveLocal } from './references.js';
 import { compactXY, knownPlaces, mapId, nearbyWorld, pointIn, ranges, revealedPoint, validXY, worldMatches, worldSummary } from './world.js';
 import { isPoint, maxEvents, routeFor, samePoint, travelLog, tripHint, tripRecord } from './journey.js';
 
+import { chatWriter } from './writer.js';
+
 export const KEY = 'scene_atlas_v1';
 const DEFAULTS = { enabled: false, locked: false, auto: true, marker:false, radius: 500, count: 6, budget: 240, trail: [], aliases:[],sendEnvironment:true };
 export const radii = [250, 500, 1000, 3000, 10000, 30000];
@@ -177,6 +179,8 @@ export function session(context, provider, paint, library) {
         return (Array.isArray(items)?items:[]).filter(p=>validXY(p) && (!p.id||visible.some(v=>v.id===p.id)))
             .slice(0,8).map(p=>pointIn(world,p));
     }
+    const writer=chatWriter(context);
+    let saveTimer,writing=null,revision=0;
     function save() {
         if (!live()) return;
         profiles.set(worldId,{...state});
@@ -190,20 +194,48 @@ export function session(context, provider, paint, library) {
         }
         storage[KEY] = online;
         dirty=true;
-        context().saveMetadataDebounced();
+        ++revision;
+        if(writer.schedule())scheduleWrite(1000);
     }
-    // Other extensions can restart the host's shared one-second debounce.
-    // Save a finished edit before the player can switch away from the chat.
-    async function flush() {
-        if(!dirty || !live() || typeof context().saveMetadata!=='function')return;
+    function scheduleWrite(delay){
+        clearTimeout(saveTimer);
         const ticket=epoch;
-        dirty=false;
-        try {await context().saveMetadata();}
-        catch {
-            if(ticket!==epoch||!live())return;
-            dirty=true;
-            context().saveMetadataDebounced();
-            status='酒馆暂未保存，已请求重试。请稍后再切换聊天。';
+        saveTimer=setTimeout(()=>{if(ticket===epoch&&live())void flush()},delay);
+        saveTimer.unref?.();
+    }
+    function stopWriting(){
+        clearTimeout(saveTimer);
+        ++revision;
+        writing=null;
+    }
+    async function flush() {
+        if(!dirty||!live())return;
+        if(writing)return writing;
+        clearTimeout(saveTimer);
+        const ticket=epoch,sequence=revision;
+        const fresh=()=>ticket===epoch&&sequence===revision&&live();
+        const next=writer.write(fresh);
+        writing=next;
+        try{
+            const result=await next;
+            if(!fresh())return;
+            if(result==='saved')dirty=false;
+            else if(result==='busy')scheduleWrite(450);
+            else if(result==='unavailable'){
+                dirty=false;
+                status='未找到可核对的酒馆保存接口，地图设置将随聊天正常保存。';
+                render();
+            }
+        }catch{
+            if(!fresh())return;
+            status='酒馆暂未保存，请稍后再试。';
+            dirty=false;
+            render();
+        }finally{
+            if(writing===next){
+                writing=null;
+                if(ticket===epoch&&sequence!==revision&&dirty&&live())scheduleWrite(100);
+            }
         }
     }
     function cancel() {
@@ -219,6 +251,7 @@ export function session(context, provider, paint, library) {
         restoring=null;
     }
     function load() {
+        stopWriting();
         releaseWaiters();
         cancel();
         dirty=false;
@@ -773,6 +806,7 @@ export function session(context, provider, paint, library) {
         restoreChoices() { if (ready() && !searching) { cancel(); dismissed=null;render(); } },
         dispose() {
             disposed = true;
+            stopWriting();
             ++epoch;
             elevationChats.clear();
             releaseWaiters();
