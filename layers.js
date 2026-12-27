@@ -1,7 +1,7 @@
 const THEMES = { standard:'liberty', dark:'liberty', light:'positron' };
 export const BASES = {
     standard:'标准', light:'简洁', dark:'暗色', classic:'经典',
-    satellite:'卫星', hybrid:'卫星混合', terrain:'地形',
+    satellite:'卫星', hybrid:'卫星混合', terrain:'地形', google:'Google 卫星',
 };
 export const LAYERS = {
     player:'我的位置', radius:'周边范围', dots:'地点编号', labels:'地名',

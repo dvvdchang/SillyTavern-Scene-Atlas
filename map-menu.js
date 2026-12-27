@@ -1,9 +1,10 @@
+import { googleSource } from './google.js';
 import { preferences, BASES, LAYERS, tileSource } from './layers.js';
 
 export function layerMenu(root, ctx, changed) {
     const $=q=>root.querySelector(q);
     const panel=$('.layer-sheet'), opener=$('.layer-toggle');
-    const options={...preferences(ctx.extensionSettings?.sceneAtlasDisplay),sources:{}};
+    const options={...preferences(ctx.extensionSettings?.sceneAtlasDisplay),sources:{},google:googleSource()};
     const credit=$('.source-credit'), address=$('.source-url');
     let mode=options.base;
     panel.querySelector('.base-choices').innerHTML=Object.entries(BASES).map(([key,name])=>
@@ -13,13 +14,13 @@ export function layerMenu(root, ctx, changed) {
     const sourceFor=k=>k==='hybrid'?'satellite':k;
     function display(next){
         mode=next;
-        const plain=['classic','satellite','terrain'].includes(mode);
+        const plain=['classic','satellite','terrain','google'].includes(mode);
         opener.title='地图图层 · '+BASES[mode];
         $('.map-mode').textContent=BASES[mode];
         for(const el of panel.querySelectorAll('button[data-base]')) {
             el.setAttribute('aria-pressed',String(el.dataset.base===mode));
             const key=sourceFor(el.dataset.base);
-            el.classList.toggle('needs-source',['satellite','terrain'].includes(key)&&!options.sources[key]);
+            el.classList.toggle('needs-source',key==='google'?!options.google.active:['satellite','terrain'].includes(key)&&!options.sources[key]);
         }
         for(const input of panel.querySelectorAll('[data-layer]')){
             const key=input.dataset.layer;
@@ -31,12 +32,35 @@ export function layerMenu(root, ctx, changed) {
     }
     function save(){
         if(ctx.extensionSettings && ctx.saveSettingsDebounced){
-            const base=['satellite','terrain','hybrid'].includes(options.base)?'standard':options.base;
+            const base=['satellite','terrain','hybrid','google'].includes(options.base)?'standard':options.base;
             ctx.extensionSettings.sceneAtlasDisplay={base,layers:{...options.layers}};
             ctx.saveSettingsDebounced();
         }
     }
+    const google=$('.google-form'),apiKey=$('.google-key'),area=$('.google-region');
+    function closeGoogle(){google.hidden=true;apiKey.value='';$('.google-error').textContent=''}
+    function forgetGoogle(){
+        closeGoogle();
+        options.google.clear();
+        if(options.base==='google'){options.base='standard';display('standard')}
+    }
+    function editGoogle(){
+        $('.source-form').hidden=true;
+        address.value=credit.value='';
+        closeGoogle();google.hidden=false;
+        area.value=navigator.language.match(/-([A-Za-z]{2})$/)?.[1].toUpperCase()||'';
+        apiKey.focus({preventScroll:true});google.scrollIntoView({block:'nearest'});
+    }
+    $('.google-cancel').onclick=closeGoogle;
+    google.onsubmit=e=>{
+        e.preventDefault();
+        try{
+            options.google.configure(apiKey.value,area.value,$('.google-roads').checked,$('.google-hidpi').checked);
+            closeGoogle();options.base='google';display('google');save();hide();changed(true);
+        }catch(error){$('.google-error').textContent=error.message}
+    };
     function editSource(key){
+        closeGoogle();
         const form=$('.source-form');
         form.hidden=false;
         form.dataset.base=key;
@@ -46,10 +70,13 @@ export function layerMenu(root, ctx, changed) {
         address.focus();
     }
     function apply(base){
+        if(base==='google')return editGoogle();
+        closeGoogle();
         const key=sourceFor(base);
         if(['satellite','terrain'].includes(key)&&!options.sources[key])return editSource(base);
         $('.source-form').hidden=true;
         address.value=credit.value='';
+        if(options.base==='google')options.google.clear();
         options.base=base;
         display(base);changed(true);save();
     }
@@ -81,14 +108,14 @@ export function layerMenu(root, ctx, changed) {
         apply('standard');
     };
     function hide(){
-        panel.hidden=true;
+        closeGoogle();panel.hidden=true;
         $('.source-form').hidden=true;
         address.value=credit.value='';
         opener.setAttribute('aria-expanded','false');
     }
     $('.layer-close').onclick=hide;
     display(mode);
-    return {options,hide,display,toggle(){
+    return {options,hide,display,forgetGoogle,toggle(){
         if (!panel.hidden) return hide();
         panel.hidden=false;
         opener.setAttribute('aria-expanded','true');

@@ -1,6 +1,8 @@
 import { clamp, MAX_LAT, pointName, meters } from './geo.js';
+import { satelliteView } from './google.js';
 import { vectorSurface } from './layers.js';
-import { onlineTrail, paperMap } from './world-view.js';
+import { asChoice, findPin } from './pins.js';
+import { markReport, onlineTrail, paperMap } from './world-view.js';
 
 const wrap = (n, width) => (n % width + width) % width;
 const size = zoom => 256 * 2 ** zoom;
@@ -24,7 +26,9 @@ export function mapView(host, pick, options, onMode) {
     const controller = new AbortController();
     let failed=false, sourceKey, frame;
     const note=$('.basemap-note');
+    const satellite=satelliteView(host,options.google,unproject);
     const surface=vectorSurface($('.vector'),phase=>{
+        if (options.base==='google')return;
         if (phase==='fallback') {
             failed=true;
             draw();
@@ -77,7 +81,10 @@ export function mapView(host, pick, options, onMode) {
         const left = Math.round(c.x - w), top = Math.round(c.y - h);
         const mode=options.base;
         const custom=options.sources[mode==='hybrid'?'satellite':mode];
-        const vector=!failed && (!custom || mode==='hybrid') && mode!=='classic';
+        const google=mode==='google'&&options.google.active;
+        if(!google)satellite.stop();
+        $('.point-credit').hidden=!google;
+        const vector=!google&&!failed && (!custom || mode==='hybrid') && mode!=='classic';
         const bitmap=custom || !vector;
         const credit=$('.custom-credit');
         credit.hidden=!custom;
@@ -85,18 +92,21 @@ export function mapView(host, pick, options, onMode) {
         $('.vector-credit').hidden=!vector;
         $('.osm-credit').hidden=!!custom&&!vector;
         $('.vector').hidden=!vector;
-        const theme=vector?mode:custom?mode:'classic';
+        const theme=google?'google':vector?mode:custom?mode:'classic';
         const updateControls=host.dataset.theme!==theme;
         host.dataset.theme=theme;
         if (sourceKey!==custom) { tiles.replaceChildren(); sourceKey=custom; }
-        if (bitmap) paintTiles(left,top,2*w,2*h,custom);
+        if(google){
+            warning.hidden=true;
+            satellite.update({left,top,zoom,width:w*2,height:h*2});
+        }else if (bitmap) paintTiles(left,top,2*w,2*h,custom);
         else { tiles.replaceChildren(); warning.hidden=true; }
         if (vector) surface.update(mode,options.layers,{center,zoom,w,h});
         if(updateControls) onMode(theme);
         overlay.replaceChildren();
         function mark(p, css, text = '') {
             const pos = project(p, zoom), sizeX = size(zoom);
-            const el = document.createElement(css === 'dot' ? 'button' : 'div');
+            const el = document.createElement(css === 'dot'||css==='pin-dot' ? 'button' : 'div');
             el.className = css;
             el.style.left = (w + wrap(pos.x - c.x + sizeX / 2, sizeX) - sizeX / 2) + 'px';
             el.style.top = (pos.y - top) + 'px';
@@ -147,9 +157,22 @@ export function mapView(host, pick, options, onMode) {
                 }
                 dot.title = place.name + ' · ' + meters(place.distance);
                 dot.setAttribute('aria-label', dot.title);
+                markReport(dot,model,place);
                 dot.onclick = () => pick(place);
             });
-            if (options.layers.player) mark(p, 'here').title = p.name;
+            if (options.layers.player) {
+                const here=mark(p,'here');here.title=p.name;
+                markReport(here,model,p);
+            }
+        }
+        if(options.layers.dots)for(const t of model.pins||[]){
+            if(findPin([t],p,null)||model.selected.some(q=>findPin([t],q,null)))continue;
+            const el=mark(t.point,'pin-dot','★');
+            const x=parseFloat(el.style.left),y=parseFloat(el.style.top);
+            if(x<0||y<0||x>w*2||y>h*2){el.remove();continue}
+            el.title=[t.name,t.access].filter(Boolean).join(' · ');
+            el.type='button';el.setAttribute('aria-label',el.title);
+            el.onclick=()=>pick(asChoice(t));
         }
         if (draft) mark(draft, 'target');
         const step = 10 ** Math.floor(Math.log10(scale(center.lat) * 86));
@@ -224,7 +247,7 @@ export function mapView(host, pick, options, onMode) {
         if (!inert && model?.point) { center = model.point; fit = true; draw(); }
     });
     listen(warning,'click',() => { tiles.replaceChildren(); draw(); });
-    listen(note,'click',()=>{failed=false;draw();});
+    listen(note,'click',()=>{satellite.stop();failed=false;draw();});
     const resize = new ResizeObserver(draw);
     resize.observe(host);
     return {
@@ -235,6 +258,7 @@ export function mapView(host, pick, options, onMode) {
             $('.layer-toggle').hidden=data.local;
             $('.credit').hidden=data.local;
             if (inert) {
+                satellite.stop();
                 if(wasActive)surface.stop();
                 track.hidden=true;
                 warning.hidden=true;
@@ -279,9 +303,9 @@ export function mapView(host, pick, options, onMode) {
             draw();
         },
         changeStyle(reset) {
-            if(reset) {surface.stop();failed=false;note.hidden=true;tiles.replaceChildren();}
+            if(reset) {satellite.stop();surface.stop();failed=false;note.hidden=true;tiles.replaceChildren();}
             draw();
         },
-        close() { paper.close();inert = true; cancelAnimationFrame(frame); controller.abort(); resize.disconnect(); surface.stop(); tiles.replaceChildren(); },
+        close() { satellite.stop();paper.close();inert = true; cancelAnimationFrame(frame); controller.abort(); resize.disconnect(); surface.stop(); tiles.replaceChildren(); },
     };
 }

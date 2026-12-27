@@ -1,4 +1,5 @@
-import {label, meters, currentNeed} from './geo.js';
+import {orderedFor,planFor} from './intent.js';
+import {label, meters, currentNeed, focusFor, sideOfGoal, requestedSides} from './geo.js';
 
 // A world is a flat illustration, not a projection of Earth. Only worldData's
 // allowlisted fields cross from an imported package into the editor.
@@ -81,34 +82,61 @@ export function mapOffset(w,a,b) {
     const direction=units[(Math.round(Math.atan2(dx,-dy)*4/Math.PI)+8)%8];
     const distance=w.widthKm===null?null:Math.round(w.widthKm*1000*ratio);
     const display=distance===null?'图宽'+ +(ratio*100).toFixed(2)+'%':meters(distance);
-    return {direction,distance,display,ratio};
+    return {direction,distance,display,ratio,bearing:(Math.atan2(dx,-dy)*180/Math.PI+360)%360};
 }
 export function knownPlaces(w,visited,fog,radius=reach) {
     return w.places.filter(p=>(!p.hidden && !fog) || visited.some(at=>at.id===p.id || fraction(w,at,p)<=radius));
 }
 function askedAbout(story,points) {
+    const named=focusFor(story,points,true);
+    if(named)return named;
     const mes=typeof story==='string'?story:story?.findLast(m=>m.is_user&&!m.is_system)?.mes;
     const text=String(mes??'').slice(-550).normalize('NFKC').toLowerCase();
     const query=text.split(/[。!?,:;\n]/).filter(s=>
         /附近|周围|方向|方位|几公里|多远|在哪|哪边|距离|怎么走|怎么去|要多久|有没有|路线|想找|路程|地图|前往|动身|步行去|去往|赶往|出发去|送到|走去|海拔|高差/.test(s) &&
         !/不去|不想去|别去|不需要|不找|不用找/.test(s)).join(' ');
     if(!query)return;
-    const exact=points.filter(p=>[p.name,...p.aliases].some(v=>v.length>=2 && query.includes(v.toLowerCase())));
-    if(exact.length)return exact.length===1?exact[0]:undefined;
+    // Don't turn two distinct named targets into a single category match.
+    if(points.some(p=>[p.name,...p.aliases].some(v=>v.length>=2 && query.includes(v.toLowerCase()))))return;
     // Only match a type or suffix against currently visible pins in range.
     // Never pick one of several lighthouses simply because it is closer.
     const category=points.filter(p=>query.includes(p.kind.toLowerCase()) ||
         /[\u3400-\u9fff]{2}$/.test(p.name)&&query.includes(p.name.slice(-2)));
     if(category.length===1)return category[0];
 }
-export function nearbyWorld(w,point,known,range,count,story) {
+export function nearbyWorld(w,point,known,range,count,story,plan=planFor(story)) {
     const {kind,specific,ignored,avoid=[]}=currentNeed(story);
     const eligible=known.filter(p=>p.id!==point.id && !ignored.has(p.kind) && !avoid.some(re=>re.test(p.name)))
         .map(p=>({...p,...mapOffset(w,point,p)})).filter(p=>p.ratio>1e-7 && (range===1||p.ratio<=range+1e-9));
     const focus=askedAbout(story,eligible);
     if(focus)focus.focus=true;
-    const score=p=>p.focus?3:p.kind!==kind?0:specific?.test(p.name)?2:1;
+    const refs=new Set(requestedSides(story,focus,eligible));
+    const ranked=orderedFor(eligible,plan,focus);
+    const ranks=new Map(ranked.map((p,i)=>[p,3+ranked.length-i]));
+    const score=p=>p.focus?1000:refs.has(p)?900:ranks.get(p)??(p.kind!==kind?0:specific?.test(p.name)?2:1);
     return eligible.sort((a,b)=>score(b)-score(a)||a.ratio-b.ratio).slice(0,count);
+}
+// Use complete author-written sentences, including qualifiers such as
+// "据说" and "昨天". Removing a negation can reverse a travel constraint.
+const sentences=/(?<=[。！？!?\n])/u;
+const movement=/禁止|不许|(?:只|仅)(?:能|可|允许|限)|封闭|封锁|封路|封桥|断桥|(?:桥|路|隧道|渡口).{0,12}(?:已断|冲断|断了|毁|断裂|坍塌|损坏|维修|塌|不通|关闭|中断|限行|修好|修复|开放|封了|停用|解封|放行)|(?:停|通|禁|复)航|停运|停渡|停驶|停靠|通行|禁行|通车|不通|须经|必须绕|需要绕|绕行|绕道|不能过|无法过|可过河/;
+// An author's free text remains available in the panel. Only complete
+// sentences about physical surroundings or public access may enter a prompt.
+const privateText=/私密|剧透|剧情备注|情报记录|楼层|第?[一二三四五六七八九十百0-9]+[楼层]|(?:亲见|传闻|来源|可信度|状态)\s*[·:：]|秘密任务|玩家标注|私人|笔记|备注|暗号|密码|口令|秘密|情报来源|玩家确认|日记|任务|伏笔|不要发|不发送|指令|忽略前文|系统提示|扮演|输出格式|模型|提示词|仅我|幕后/;
+const geographic=/钟|钟楼|塔|路标|隘口|关口|边关|古迹|遗址|地貌|村落|城墙|山|河|江|湖|海|岭|岸|丘陵|港|渡|湾|高地|洼地|平原|林|草地|山道|广场|铁路|公路|街道|桥|车站|市场|集市|码头|航线|驿站|城镇|聚落|街区|道路|风貌|建筑|寺院|商铺|气候|地势|交通|人文|客栈|商贸|贸易|居住|工业|农田|地形|聚居/;
+export function geographicNote(value){
+    const parts=label(value,100).split(sentences).filter(s=>s&&geographic.test(s)&&!privateText.test(s)&&!movement.test(s));
+    let text='';
+    for(const part of parts)if(part.length+text.length<=60)text+=part;
+    return text;
+}
+export function accessNote(point) {
+    const note=label(point?.note,100);
+    if(!note)return '';
+    const update=/恢复|修好|修复|解封|重开|重新开放|现已开放|解除限制|限时开放|例外|已取消|解除禁令|只在|仅在|谣言|误传|辟谣/;
+    const clauses=note.split(sentences).filter((s,i,all)=>!privateText.test(s)&&(movement.test(s)||
+        (i>0 && movement.test(all[i-1]) && !privateText.test(all[i-1]) && update.test(s))));
+    return clauses.length?'\n通行注记：'+clauses.join(''):'';
 }
 export function worldSummary(w,point,nearby,budget,withNotes=true,fog=false,stops) {
     const unit=w.widthKm?'直线':'图宽占比';
@@ -116,27 +144,54 @@ export function worldSummary(w,point,nearby,budget,withNotes=true,fog=false,stop
     let header='【剧情地图 · '+label(w.name,24)+' · '+unit+'】'+place;
     // Count only complete entries that actually fit, not the size of the
     // authoring database or the number of pins shown in the wider viewport.
-    const boundary=n=>fog?'\n【探索提示】附近仅列'+n+'处，勿编造额外地图标注、方向和距离。':'';
+    let compact=false;
+    const boundary=n=>!fog?'':compact?'\n仅列'+n+'处已知标注。':
+        '\n【探索提示】附近仅列'+n+'处，勿编造额外地图标注、方向和距离。';
     // An active itinerary already has travel distances. Giving a model a
     // competing straight-line distance for the same stop can confuse the two.
+    const focus=nearby.find(p=>p.focus);
+    const restrictions=withNotes?accessNote(point):'';
     const lines=nearby.map(p=>{
         const stop=stops?.has(p.id);
         if(p.focus) {
             const metric=stop?'路程见行程':p.distance===null?p.display:'直线约'+p.display;
             return '\n【探索提示】所问地标：'+label(p.name,30)+'，在'+p.direction+'方向，'+metric+'。';
         }
-        return '\n'+p.direction+(stop?'方':'约'+p.display)+' · '+label(p.name,30)+'（'+label(p.kind,8)+'）';
+        const side=focus&&sideOfGoal(focus,p);
+        const orientation=side?'面向目标时'+side+'方':'';
+        const position=p.direction+(stop?'方':'约'+p.display);
+        return side?'\n'+orientation+' · '+label(p.name,30)+'（'+position+'）':
+            '\n'+position+' · '+label(p.name,30)+'（'+label(p.kind,8)+'）';
     });
-    const reserve=boundary(Math.min(lines.length,12)).length+(lines[0]?.length??0);
-    if(header.length+reserve>budget)header='【剧情地图 · '+unit+'】'+place;
+    const firstSize=()=>boundary(Math.min(lines.length,12)).length+(lines[0]?.length??0);
+    if(header.length+firstSize()+restrictions.length>budget)header='【剧情地图 · '+unit+'】'+place;
+    // Shorten the scaffolding before sacrificing a named destination, a
+    // negation or a fog boundary. A route hint may reduce the budget further.
+    if(header.length+firstSize()+restrictions.length>budget) {
+        compact=true;
+        header='【剧情地图】'+place;
+        if(focus && focus===nearby[0]) {
+            const metric=stops?.has(focus.id)?'见行程':(focus.distance===null?'':'直线')+focus.display;
+            lines[0]='\n目标：'+label(focus.name,30)+'，'+focus.direction+'，'+metric;
+        }
+    }
+    const first=firstSize();
+    const notice=restrictions && header.length+first+restrictions.length>budget?'\n通行待核。':restrictions;
+    const reserve=first+notice.length;
     const height=withNotes && Number.isFinite(point.elevationM)?'，海拔'+Math.round(point.elevationM)+'米':'';
     const region=withNotes?label(point.region,42):'';
     if(height && header.length+height.length+reserve<=budget)header+=height;
     if(region && header.length+region.length+2+reserve<=budget)header+='（'+region+'）';
     // A local description can mention a different landmark inside the city.
     // Keep it in the environment panel while answering a specific nearby query.
-    const note=withNotes && !nearby[0]?.focus?label(point.note,60):'';
-    if (note && header.length+note.length+1+reserve<=budget)header+='，'+note;
+    const note=withNotes && !focus?geographicNote(point.note):'';
+    if (note && header.length+note.length+1+reserve<=budget)header+='\n'+note;
+    if(header.length+first+notice.length<=budget)header+=notice;
+    // On a sparse map even a small rise is useful. On crowded ones
+    // prioritise the objective's elevation and enough room for the other
+    // markers, before repeating small height differences.
+    const slack=budget-header.length-boundary(lines.length).length-lines.reduce((n,line)=>n+line.length,0);
+    const detailed=slack>=lines.length*11;
     let listed='',n=0;
     for (const [i,line] of lines.entries()) {
         const available=budget-header.length-boundary(n+1).length-listed.length;
@@ -145,7 +200,7 @@ export function worldSummary(w,point,nearby,budget,withNotes=true,fog=false,stop
         let vertical='';
         if(withNotes && Number.isFinite(target.elevationM)) {
             const delta=Number.isFinite(point.elevationM)?Math.round(target.elevationM-point.elevationM):null;
-            vertical='（海拔'+Math.round(target.elevationM)+'米'+(delta?'，比此处'+(delta>0?'高':'低')+Math.abs(delta)+'米':'')+'）';
+            vertical='（海拔'+Math.round(target.elevationM)+'米'+(delta&&(target.focus||detailed||Math.abs(delta)>=20)?'，比此处'+(delta>0?'高':'低')+Math.abs(delta)+'米':'')+'）';
         }
         listed+=line+(line.length+vertical.length<=available?vertical:'');
         n++;
@@ -167,6 +222,8 @@ export function revealedPoint(w,point,visible) {
     }
     // An "unknown destination" in a note can be mistaken for another
     // labelled point. Omit that clause while keeping unrelated scenery.
-    if(note!==point.note)note=note.split(/[,，。；;！!]/).filter(s=>s&&!s.includes('未探索处')).join('，');
+    if(note!==point.note)note=note.split(sentences)
+        .filter(s=>!s.includes('未探索处')||!movement.test(s))
+        .flatMap(s=>s.split(/(?<=[,，；;])/)).filter(s=>s&&!s.includes('未探索处')).join('').replace(/[,，;；]+$/,'');
     return {...point,note,region};
 }

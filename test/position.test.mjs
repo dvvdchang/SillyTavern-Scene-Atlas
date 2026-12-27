@@ -32,7 +32,8 @@ test('等待查询时隐藏旧地址，重复事件不再查询，切卡后忽�
     assert.equal(calls,1);assert.equal(ctx.prompt,'');
     await ctx.change('B');resolve([B]);await tick();assert.equal(ctx.prompt,'');
     await ctx.change('A');assert.equal(ctx.prompt,'');
-    app.keepPrevious();assert.match(ctx.prompt,/当前位置：上海站/);
+    app.keepPrevious();assert.match(ctx.prompt,/地图参照：上海站/);
+    assert.match(ctx.prompt,/正文场景：上海南站/);assert.doesNotMatch(ctx.prompt,/当前位置：上海南站/);
 });
 test('跨城待确认可撤回，单独搜索不影响背景',async()=>{
     const {ctx,app,state}=setup();

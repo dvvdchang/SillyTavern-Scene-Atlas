@@ -1,3 +1,5 @@
+import { followup, orderedFor, planFor, playerLine } from './intent.js';
+
 export const MAX_LAT = 85.0511287;
 export const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
 export const valid = p => !!p && Number.isFinite(p.lat) && Math.abs(p.lat) <= MAX_LAT
@@ -31,7 +33,7 @@ export const pointName = p => p.lat.toFixed(4) + ', ' + p.lon.toFixed(4);
 
 function category(key, type) {
     if (/^(hospital|pharmacy|clinic|doctors|dentist|healthcare)$/.test(type)) return '医疗';
-    if (/^(railway|public_transport|aeroway)$/.test(key) || /^(station|bus_stop|bus_station|ferry_terminal|subway_entrance|train_station|taxi)$/.test(type)) return '交通';
+    if (/^(railway|public_transport|aeroway)$/.test(key) || /^(station|bus_stop|bus_station|bridge|pier|ferry|ferry_terminal|subway_entrance|train_station|taxi)$/.test(type)) return '交通';
     if (/^(cafe|bar|pub|fast_food|food_court|restaurant|ice_cream|bakery|tea|coffee)$/.test(type)) return '餐饮';
     if (/^(natural|waterway|landuse)$/.test(key) || /^(park|garden|peak|wood|beach|nature_reserve)$/.test(type)) return '自然';
     if (/^(hotel|motel|guest_house|hostel|apartment)$/.test(type)) return '住宿';
@@ -78,9 +80,12 @@ function refused(before, word) {
 }
 export function currentNeed(story) {
     const recent = typeof story === 'string' ? [{mes:story,is_user:true}] : story;
-    const players = recent.filter(m => m.is_user);
+    const players = recent.filter(m => m.is_user&&!m.is_system);
     const ignored = new Set();
-    for (const m of (players.length ? players : recent).slice().reverse()) {
+    // A finished errand must not silently rank the next unrelated turn.
+    // Only an explicit continuation can reuse an earlier category.
+    const latest=players.length ? players : recent;
+    for (const m of latest.slice(followup(playerLine(story))?-2:-1).reverse()) {
         const text = String(m.mes ?? '').slice(-500);
         const parts = text.split(/[，。；！？,;!?\n]|但是|改为|而是|还是想|只想|不过|改去/);
         const rejected = new Map(), wanted = new Map();
@@ -119,26 +124,81 @@ export function currentNeed(story) {
 
 export const coordinateKey=p=>p.lat.toFixed(6)+','+p.lon.toFixed(6);
 
-function focusFor(story,places) {
-    const user=typeof story==='string'?story:story.findLast(m=>m.is_user&&!m.is_system)?.mes;
-    const text=String(user||'').slice(-1200).normalize('NFKC').toLowerCase();
-    if (!text) return;
-    const matches=[];
-    for(const p of places){
-        if(p.name.length<2) continue;
-        const i=text.lastIndexOf(p.name.toLowerCase());
-        if(i<0)continue;
-        const before=text.slice(Math.max(0,i-15),i);
-        if(/(?:不去|不想去|别去|没去|离开|走出|而不是|不要去|回忆起|不打算去|刚从|来自)$/.test(before))continue;
-        const destination=/(?:到|去|往|找|向|赶赴|靠近|寻找|送到)(?:了|那座|那家|附近的)?$/.test(before);
-        matches.push({p,i,destination});
+// Prioritise a player's destination or question over place names in a
+// companion's plan. This affects relevance only, never confirms an arrival.
+export function focusFor(story,places,requireCue=false) {
+    const user=typeof story==='string'?story:story?.findLast(m=>m.is_user&&!m.is_system)?.mes;
+    const text=String(user||'').slice(-1800).normalize('NFKC').toLowerCase();
+    if(!text)return;
+    // Score a spelling once even if hundreds of pins share the same alias.
+    // Keep all matching pins until the longest, highest priority mention wins.
+    const owners=new Map();
+    for(const p of places) {
+        for(const raw of [p.name,...(p.aliases||[])]) {
+            const name=label(raw).toLowerCase();
+            if(name.length<2 || !text.includes(name))continue;
+            if(!owners.has(name))owners.set(name,new Set());
+            owners.get(name).add(p);
+        }
     }
-    matches.sort((a,b)=>Number(b.destination)-Number(a.destination)||b.i-a.i||b.p.name.length-a.p.name.length);
+    const matches=[];
+    for(const [name,points] of owners){
+        let best;
+        for(let i=text.indexOf(name);i>=0;i=text.indexOf(name,i+name.length)) {
+            const before=text.slice(Math.max(0,i-65),i).split(/[,.!?:;\n。…]/).at(-1);
+            const after=text.slice(i+name.length,i+name.length+25).split(/[,.!?:;\n。]/)[0];
+            if (/(?:不去|不想去|别去|没去|离开|走出|而不是|不要去|回忆起|不打算去|刚从|来自|途经|路过|经由|经过|绕开|避开|不往|不去看|不去找|从|告别)$/.test(before))continue;
+            if (/(?:不|没|别|未)(?:愿意|准备|打算|再|想|要|会|能|决定){0,3}(?:去|前往|赶往|到|走去|面朝|面向)$/.test(before))continue;
+            const question=/哪边|在哪|朝哪|方向|几公里|多远|距离|怎么去|怎么走|怎么到|什么方位|海拔|高差|路线/.test(before.slice(-15)+after);
+            const face=/(?:面向|面朝|正对着?|朝着|望向|看向|面对)$/.test(before);
+            const want=/(?:到|去|往|找|向|赶赴|靠近|寻找|送到|直奔|抵达)(?:了|那座|那家|附近的)?$/.test(before);
+            const sideStory=/(?:他|她|别人|朋友|同伴|旅伴|队友|同行者|有人|向导|听说|传说|提到|听闻|记得|回忆|曾经|上次|昨天|去年)/.test(before)
+                && !/(?:我|我们|咱们|玩家)(?:自己|一起|打算|也|则|现在|要|马上|步行|决定|想|正|先|只|得|还){0,4}(?:去|前往|赶赴|到|面向|面朝|走去|出发去)$/.test(before);
+            const joint=/(?:和|跟|与|陪|同)(?:我|我们|她|他|同伴|朋友|旅伴|队友|同行者)(?:一起|结伴|步行|开车|搭船|现在|先|出发|动身){0,4}(?:去|到|前往|赶往|走去)$/.test(before);
+            if(sideStory&&!joint&&!question&&!face)continue;
+            const later=/改天|明天|等会儿|下次|以后|到时候|后天|将来/.test(before);
+            const actor=joint||/(?:我|咱们|玩家)/.test(before)&&!/转告|告诉|吩咐|让他|让她/.test(before);
+            const primary=/(?:最后|最终|终点|改去|改道|改往|改成)/.test(before);
+            const waypoint=/(?:途中|顺路|中途|半路|沿途|顺道)/.test(before);
+            const faceOther=face&&!actor&&!/^(?:现在|站着|正|直接|请|请你|转身)?(?:面向|面朝|正对着?|朝着|望向|看向|面对)$/.test(before);
+            const score=face&&!faceOther?8:question?7:want?(later||waypoint?1:primary?6:actor?5:4):0;
+            if (requireCue && !score) continue;
+            if(!best||score>=best.score)best={i,score,length:name.length};
+        }
+        if(best)for(const p of points)matches.push({...best,p});
+    }
+    matches.sort((a,b)=>b.score-a.score || b.i-a.i || b.length-a.length);
     const first=matches[0]?.p;
-    if (first && matches.every(v=>v.p.name!==first.name || v.p===first || relative(first,v.p).distance<50)) return first;
+    if(!first)return;
+    const tied=matches.filter(v=>v.i===matches[0].i && v.score===matches[0].score && v.length===matches[0].length);
+    if (tied.some(v=>v.p!==first && (!valid(v.p)||!valid(first)||relative(first,v.p).distance>=50)))return;
+    return first;
 }
 
-export function selectNearby(point, places, radius, count, story = '') {
+// Only place an object to the player's left/right when there is an explicit
+// reference point. Use the already filtered set so fog and radius still apply.
+export function requestedSides(story,focus,places) {
+    if(!focus)return [];
+    const mes=typeof story==='string'?story:story?.findLast(m=>m.is_user&&!m.is_system)?.mes;
+    const text=String(mes??'').slice(-1800);
+    const both=/左右(?:两[侧边旁]|两手|[各分都])|两[侧边旁]/.test(text);
+    const sides=new Set();
+    if(both){sides.add('左');sides.add('右');}
+    for(const match of text.matchAll(/([左右])(?:([前后])|手|边|侧|方)/g))sides.add(match[1]+(match[2]||''));
+    if(/身后|正后方|背后有什么/.test(text))sides.add('后');
+    const picked=new Set();
+    for(const side of sides){
+        const eligible=places.filter(p=>p!==focus&&p.name!==focus.name&&sideOfGoal(focus,p).startsWith(side));
+        const exact=eligible.filter(p=>sideOfGoal(focus,p)===side);
+        const pool=exact.length?exact:eligible;
+        const range=p=>p.ratio??p.distance;
+        const nearest=pool.sort((a,b)=>range(a)-range(b))[0];
+        if(nearest)picked.add(nearest);
+    }
+    return places.filter(p=>picked.has(p));
+}
+
+export function selectNearby(point, places, radius, count, story = '', plan=planFor(story)) {
     const { kind:need, specific, ignored, avoid=[], compare } = currentNeed(story);
     const all = places.filter(valid).map(p => ({ ...p, name: label(p.name, 34), ...relative(point,p,true) }))
         .filter(p => p.name && !ignored.has(p.kind) && !avoid.some(re=>re.test(p.name+' '+(p.type??'')))
@@ -148,7 +208,7 @@ export function selectNearby(point, places, radius, count, story = '') {
     const origin = point.name?.replace(/(?:火车站|车站|站|駅)$/, '');
     function take(p) {
         const key = p.name.replace(/\s/g, '').toLowerCase();
-        if (used.has(key) || chosen.length >= count || categories.get(p.kind) >= 2) return;
+        if (used.has(key) || chosen.length >= count || (!p.requestedSide && categories.get(p.kind) >= 2)) return;
         if (p.kind === '交通' && p.distance < 100 && origin === p.name.replace(/(?:火车站|车站|站|駅)$/, '')) return;
         used.add(key);
         categories.set(p.kind, (categories.get(p.kind) || 0) + 1);
@@ -156,6 +216,11 @@ export function selectNearby(point, places, radius, count, story = '') {
     }
     const focus=focusFor(story,all);
     if (focus) { focus.focus=true;take(focus); }
+    for(const p of requestedSides(story,focus,all))take({...p,requestedSide:true});
+    const guided=orderedFor(all,plan,focus);
+    // Preserve subtype and diversity for simple pharmacy/coffee requests.
+    if(plan.picks.length||plan.goals.length>1||!specific)
+        for(const p of guided)take(p);
     const targets=compare?2:1;
     if (specific) {
         for (const p of all) {
@@ -185,13 +250,14 @@ export function featureGroup(kind) {
 export function relationText(link,options={}) {
     if(!link)return '';
     const parts=[];
+    if(link.spans&&options.infoRoads!==false&&options.infoWater!==false)parts.push('桥位跨'+label(link.spans,18));
     if(link.water && options.infoWater!==false)parts.push('直线跨'+label(link.water,18));
     if(options.infoRoads!==false) {
         if(link.rail)parts.push('直线与铁路平面相交');
         if(link.motorway)parts.push('直线与高速公路平面相交');
         if(link.bridge && options.infoWater!==false) {
             const b=link.bridge;
-            parts.push('附近'+label(b.name,19)+'在'+label(b.direction,2)+'约'+meters(b.distance));
+            parts.push('桥位'+label(b.name,19)+'在'+label(b.direction,2)+'约'+meters(b.distance)+'，开闭未知');
         }
     }
     return parts.length?parts.join('，')+'，通行须核实':'';
@@ -224,7 +290,7 @@ export function summary(point,places,budget=240,environment=[],options={}) {
     const name=label(point.name,36)||pointName(point);
     const region=[point.region,point.city].filter((s,i,a)=>s&&a.indexOf(s)===i).join(' · ');
     const area=label(point.area||region,34).replaceAll(' · ','/'),detail=label(point.detail,12);
-    const headers='【剧情地理背景 · 直线距离，视野和路线待核】';
+    const headers='【剧情地理背景 · 直线距离，地标未必途经】';
     const base='\n当前位置：'+name+(detail?' · '+detail+'（按车站定位）':'');
     const areas=area && area!=='坐标'?'（'+area+'）':'';
     const desc=p=>label(p.name,32)+'（'+label(p.kind,5)+'）';
@@ -253,21 +319,36 @@ export function summary(point,places,budget=240,environment=[],options={}) {
     };
     let main='',relation='';
     if(pick) {
-        const lead=focus?'\n目标方位：'+label(pick.name,30)+'，'+compass(pick)+'约'+meters(pick.distance):poi(pick);
+        const lead=focus?'\n从此处看，'+label(pick.name,30)+'在'+compass(pick)+'约'+meters(pick.distance)+'，起步路线未定':poi(pick);
         main=lead;
         relation=extra(pick);
     }
     // At the smallest setting protect the point, its direction and the water
     // crossing before adding district context or decorative features.
-    const crossing=relation?'\n'+describeLink(relation):'';
+    let crossing=relation?'\n'+describeLink(relation):'';
     let result=headers+base;
     if (result.length+main.length+crossing.length>budget)result='【地图 · 直线】'+base;
+    if(pick && result.length+main.length+crossing.length>budget){
+        const water=opts.infoWater!==false && (getLink(pick)?.water||opts.infoRoads!==false&&getLink(pick)?.spans);
+        const short=water?'\n直线跨'+label(water,18)+'，通行须核实':'\n直线可能有阻隔，通行须核实';
+        if(relation)crossing=short;
+        if(result.length+main.length+crossing.length>budget){
+            main='\n'+(focus?'目标：':'')+label(pick.name,32)+'，'+compass(pick)+'约'+meters(pick.distance);
+        }
+        if(result.length+main.length+crossing.length>budget){
+            result='【地图 · 直线】\n当前位置：'+name+(detail?'（按车站定位）':'');
+            if(relation && result.length+main.length+crossing.length>budget)
+                crossing=water?'\n直线跨水，通行须核实':'\n通行须核实';
+        }
+    }
     const append=line=>{if(!line||result.length+line.length>budget)return false;result+=line;return true;};
     if(result.length+areas.length+main.length+crossing.length<=budget)append(areas);
     if (pick) {
         const top=peak?'，峰顶标高'+peak.height+'米':'';
         const delta=height(pick);
-        if(!append(main+top+delta)&&!append(main+top))append(main);
+        const extraRoom=budget-result.length-main.length-crossing.length;
+        const vertical=[top+delta,top,delta].find(s=>s&&s.length<=extraRoom);
+        append(main+(vertical||''));
         if(crossing) {
             if(append(crossing))emitted.add(relation);
             else append('\n直线可能有阻隔，通行须核实');
@@ -276,12 +357,16 @@ export function summary(point,places,budget=240,environment=[],options={}) {
     if (terrain?.text && !append('\n'+(terrain.stale?'前次采样：':'')+label(terrain.text,68).replaceAll(',','，')) && Number.isFinite(terrain.center))
         append('\n'+(terrain.stale?'前次采样：':'')+'地表海拔约'+terrain.center+'米');
     const priority={watercourse:0,peak:1,waterLabel:2,water:3,area:3,land:4,artery:5,road:6,rail:6,main:7,bridge:8,park:9,locality:10,district:11};
+    if(opts.plan?.goals.some(g=>g==='过河'||g==='临水'))Object.assign(priority,{watercourse:-4,water:-3,bridge:-2});
+    if(opts.plan?.goals.includes('离城'))Object.assign(priority,{main:-4,artery:-3,road:-2});
+    if(opts.plan?.goals.includes('登高'))Object.assign(priority,{peak:-4,land:-2});
     const sorted=facts.slice().sort((a,b)=>{
         const score=f=>f.inside?-1:priority[f.kind]??5;
         return score(a)-score(b)||(a.distance||0)-(b.distance||0);
     });
     const names=new Set();
-    const reserve=places.length>1?Math.min(focus?55:38,Math.max(0,budget-result.length-38)):0;
+    const requested=places.filter(p=>p.requestedSide).length;
+    const reserve=places.length>1?Math.min(requested?requested*44:focus?54:38,Math.max(0,budget-result.length-38)):0;
     const room=Math.min(106,budget-result.length-reserve);
     let caution=false;
     for(const f of sorted) {
@@ -311,9 +396,11 @@ export function summary(point,places,budget=240,environment=[],options={}) {
         const raw=extra(p), note=emitted.has(raw)?'':describeLink(raw);
         const line=poi(p);
         const side=focus && sideOfGoal(focus,p);
-        if(side && !oriented && !note) {
-            oriented=append('\n面向目标时，'+side+'方'+label(p.name,30)+'（'+label(p.direction,2)+'约'+meters(p.distance)+'，仅作参照）');
-            if(oriented)continue;
+        if(side && (!oriented||p.requestedSide) && !note) {
+            if(append('\n面向目标时，'+side+'方'+label(p.name,30)+'（'+label(p.direction,2)+'约'+meters(p.distance)+'，仅作参照）')){
+                oriented=true;
+                continue;
+            }
         }
         if(append(line+height(p)+(note?'，'+note:''))) {if(note)emitted.add(raw);}
         else if(!note)append(line);

@@ -189,7 +189,7 @@ export function worldPanel(root,library,actions) {
         show(p.id?'编辑地点':'标注地点',back);
         const form=el('form',null,'world-form');
         const suggestion=get().awaiting && !['途中','未知'].includes(get().awaiting) ? get().awaiting : '';
-        const name=input('place-name',p.id?p.name:suggestion,'如潮生港');name.required=true;name.maxLength=30;
+        const name=input('place-name',p.id?p.name:p.suggestion||suggestion,'如潮生港');name.required=true;name.maxLength=30;
         const options=[...new Set([...kinds,p.kind].filter(Boolean))].map(k=>[k,k]);
         const kind=select('place-kind',options,p.kind||'城镇');
         const aliases=input('place-aliases',(p.aliases||[]).join('、'),'用顿号分开，如旧港、海门');

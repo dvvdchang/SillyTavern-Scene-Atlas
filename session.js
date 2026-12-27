@@ -1,11 +1,15 @@
 import { clamp, coordinateKey, label, pointName, relative, selectNearby, summary, valid, coordinates } from './geo.js';
-import { detectScene, possibleArrival, rankMatches, messagePlace, variablePlace, sceneResult } from './locate.js';
-import { bindSceneFormatter, prepareScenePrompt, TAG_RULE } from './scene-tag.js';
+import { cardLabel, canSuggest, detectScene, possibleArrival, rankMatches, messagePlace, variablePlace, sceneResult } from './locate.js';
+import { caps, contextPoint, exposed, selectContext, planTurn, spatialHint } from './survey.js';
+import { isRelevant, planFor } from './intent.js';
+import { bindSceneFormatter, prepareScenePrompt, readSceneRecord, TAG_RULE } from './scene-tag.js';
+import { analysisBody, analysisSources, recoveryInput, requestRecovery } from './recovery.js';
+import { needsReview, changeSet, mergedUpdate, collectReports, editReport, loadReports, reportedPosition, reportLimit, reportLines, reportSignals, UPDATE_RULE } from './updates.js';
 import { cityOf, knownStation, sameStation, stationArea, stationParts } from './places.js';
 import { referenceSpec, resolveLocal } from './references.js';
-import { compactXY, knownPlaces, mapId, nearbyWorld, pointIn, ranges, revealedPoint, validXY, worldMatches, worldSummary } from './world.js';
+import { accessNote, compactXY, knownPlaces, mapId, nearbyWorld, pointIn, ranges, revealedPoint, validXY, worldMatches, worldSummary } from './world.js';
 import { isPoint, maxEvents, routeFor, samePoint, travelLog, tripHint, tripRecord } from './journey.js';
-
+import { allowedPins, asChoice, changePin, findPin, loadPins, pinLines, publicPoint, sameLabel, sharedPins, suggest } from './pins.js';
 import { chatWriter } from './writer.js';
 
 export const KEY = 'scene_atlas_v1';
@@ -19,9 +23,13 @@ function stateFor(raw={},local=false) {
         (check(r.point)||r.plan===null||check(r.plan?.to))).slice(-maxEvents)
         :trail.filter(r=>check(r.point)).map(({i,mark,point})=>({i,mark,point:compact(point)}));
     return { ...DEFAULTS, ...raw, enabled: raw.enabled === true, locked: raw.locked === true,
+        pins:loadPins(raw.pins,local),
+        updates:raw.marker===true && raw.updates===true, reports:loadReports(raw.reports),
         auto: raw.auto !== false, marker: raw.marker === true, radius: radii.includes(raw.radius) ? raw.radius : 500,
         range:ranges.includes(raw.range)?raw.range:0.35, fog:raw.fog===true, tracks:raw.tracks!==false,sendTrip:raw.sendTrip===true,
         sendEnvironment:raw.sendEnvironment!==false,
+        adapt:raw.adapt!==false,maxRange:caps.includes(raw.maxRange)?raw.maxRange:30000,
+        sendNature:raw.sendNature!==false,sendCulture:raw.sendCulture!==false,sendTransport:raw.sendTransport!==false,
         infoWater:raw.infoWater!==false,infoRoads:raw.infoRoads!==false,infoLand:raw.infoLand!==false,infoTerrain:raw.infoTerrain!==false,
         aliases:Array.isArray(raw.aliases)?raw.aliases.filter(r=>check(r?.point)&&aliasName(r?.name)).slice(0,40)
             .map(r=>({name:aliasName(r.name),point:compact(r.point)})):[],
@@ -42,7 +50,14 @@ function anchor(chat, i = chat.length - 1) {
     if (i === -1) return { i, mark: 'start' };
     const m = chat[i];
     if (!m) return { i, mark: '' };
-    const key = [m.send_date, m.swipe_id ?? 0, m.is_user, m.mes].join('|');
+    // MVU may append a status placeholder after MESSAGE_RECEIVED. It is
+    // not a new story or a reason to discard a correction on this swipe.
+    let text=m.mes;
+    if(typeof text==='string'&&/<Scene(?:Atlas|Location)>/i.test(text)&&/<StatusPlaceHolderImpl\s*\/>\s*$/i.test(text)){
+        const record=readSceneRecord(m);
+        if(record?.suffix)text=text.slice(0,-record.suffix.length);
+    }
+    const key = [m.send_date, m.swipe_id ?? 0, m.is_user, text].join('|');
     let hash = 0;
     for (let n = 0; n < key.length; n++) hash = (Math.imul(hash, 31) + key.charCodeAt(n)) | 0;
     return { i, mark: String(hash) };
@@ -70,7 +85,7 @@ export function session(context, provider, paint, library) {
     const local=()=>Boolean(worldId);
     const compact=p=>local()?compactXY(p):shortPoint(p);
     let id = '', storage, state, active, task, status = '', results = [], pending = '', disposed = false;
-    let searching = false, dismissed = null, dirty=false;
+    let searching = false, dismissed = null, dirty=false, suggestion=null;
     let storyTurn = false;
     const ctx = context();
     const events = ctx.eventTypes || ctx.event_types;
@@ -80,6 +95,7 @@ export function session(context, provider, paint, library) {
     });
     const markerAvailable = () => !!unbind && !!events.CHAT_COMPLETION_PROMPT_READY && context().mainApi === 'openai';
     const shouldMark = () => live() && (!local()||!!world) && state.enabled && state.auto && state.marker && !state.locked && markerAvailable();
+    const rule=()=>state.updates?UPDATE_RULE:TAG_RULE;
     const hooks = [];
     let previousVariable = '';
     const live = () => {
@@ -93,7 +109,7 @@ export function session(context, provider, paint, library) {
     };
     const row = () => state.pin ?? state.trail.findLast(r => matches(context().chat, r));
     const lastConfirmed = () => state.pin ?? state.trail.findLast(r => r.point && matches(context().chat, r));
-    const names = () => [...state.aliases.map(r=>r.name),...(world?.places.flatMap(p=>[p.name,...p.aliases])??[])];
+    const names = () => [...state.aliases.map(r=>r.name),...state.pins.map(p=>p.name),...(world?.places.flatMap(p=>[p.name,...p.aliases])??[])];
     const aliasFor = q=>state.aliases.find(r=>r.name===q);
     function knownNames(entry,aliases) {
         const places=Array.isArray(entry?.places)?entry.places:[];
@@ -111,9 +127,279 @@ export function session(context, provider, paint, library) {
             routeFor(world,from,plan.to,plan.mode,plan.speed,visible,plan.direct):null;
         return {journey,visible,route,moving:Boolean(route&&plan.started)};
     }
+    // ST assigns the *next* swipe number while the prior text is still
+    // displayed. That empty slot must not inherit the replaced outcome.
+    const pendingSwipe=m=>Array.isArray(m?.swipes)&&m.swipes.length>0&&m.swipe_id>=m.swipes.length;
+    // Costs and connection choices belong to this page, never to an
+    // imported character, world or chat. Only a normal, armed generation
+    // with a fresh assistant reply may start an automatic request.
+    let parser={mode:'off',source:'',note:''},analysisTask=null,armed=null;
+    const standalone=()=>parser.mode==='separate'&&state.updates;
+    const ownRecord=i=>state.reports.findLast(entry=>entry.i===i&&matches(context().chat,entry));
+    function acceptedPosition(record,i){
+        if(!record?.position)return '';
+        const ctx=context(),last=lastConfirmed();
+        // An unchanged, already known place needs no second paid opinion.
+        if(last?.point?.name===record.position)return record.position;
+        return reportedPosition(record,ctx.chat[i-1],ctx.name1,knownNames(last,names()));
+    }
+    function updateAt(i){
+        const message=context().chat[i],entry=ownRecord(i);
+        return mergedUpdate(message,entry,!!entry?.repair&&!acceptedPosition(changeSet(message),i));
+    }
+    function changedPlace(i,savedNames){
+        const chat=context().chat,m=chat[i];
+        const value=messagePlace(m,savedNames);
+        if(!state.updates||!value||!m?.variables?.[m.swipe_id??0]?.stat_data)return value;
+        // MVU snapshots carry over unchanged fields. The copy made for a
+        // missing patch must not drag a corrected position back next turn.
+        for(let j=i-1;j>=Math.max(i-6,0);j--){
+            const prev=chat[j];
+            if(prev?.is_system||!prev?.variables?.[prev.swipe_id??0]?.stat_data)continue;
+            if(value===messagePlace(prev,savedNames)&&lastConfirmed()?.point)return '';
+            break;
+        }
+        return value;
+    }
+    function stopAnalysis(reset=false,note=''){
+        analysisTask?.controller.abort();
+        if(analysisTask)clearTimeout(analysisTask.timer);
+        analysisTask=null;clearTimeout(armed?.timer);armed=null;
+        if(reset)parser={mode:'off',source:'',note:''};
+        else parser.note=note;
+    }
+    function analysis(source,mode){
+        if(!ready())return;
+        if(mode==='off'){stopAnalysis(true);render();return;}
+        if(!['manual','missing','separate'].includes(mode)||!state.updates||!shouldMark()||
+            !analysisSources(context()).some(s=>s.id===source))return;
+        stopAnalysis(true);
+        parser={source,mode,note:''};render();
+    }
+    function analysisMatches(a){
+        if(!a||!live()||state.locked||!state.auto||!state.updates||!state.enabled)return false;
+        const chat=context().chat;
+        return id===a.chatKey&&worldId===a.worldId&&a.i===chat.length-1&&matches(chat,a)&&!pendingSwipe(chat[a.i]);
+    }
+    function applyRecovery(a,repair) {
+        const current=ownRecord(a.i);
+        const entry=current??{i:a.i,mark:a.mark,off:0};
+        if(entry.repair)return;
+        const message=context().chat[a.i],original=changeSet(message);
+        entry.repair=repair;
+        if(!current)state.reports=[...state.reports,entry].slice(-reportLimit);
+        const result=updateAt(a.i);
+        const count=result?.items.filter(r=>r.supplement).length||0;
+        const previous=row();
+        const keep=previous?.i===a.i&&previous?.point;
+        const canMove=!keep&&!acceptedPosition(original,a.i);
+        // Never override a current manual choice, a card update or a valid
+        // primary record, and never resolve new report names as coordinates.
+        if(canMove&&result?.position&&!['原地','未知'].includes(result.position)) {
+            const tag=turnTag(a.i,names());
+            const last=lastConfirmed();
+            if(tag?.waiting==='途中'){
+                cancel();record(a,{awaiting:'途中',source:'补解析'});
+            }else if(tag?.name&&last?.point?.name!==tag.name) {
+                const pool=world?itinerary().visible:last?.places||[];
+                const found=world?worldMatches(world,tag.name,pool):pool.filter(p=>p.name===tag.name&&valid(p));
+                cancel();
+                if(found.length===1)void setPoint(found[0],'补解析',a);
+                else record(a,{awaiting:tag.name,choices:found.slice(0,8).map(compact),source:'补解析'});
+            }
+        }
+        parser.note=count?'解析完成，补入 '+count+' 条见闻。':'解析完成，没有新增见闻。';
+        if(repair.partial)parser.note+='出处不符的部分已忽略。';
+        save();render();
+    }
+    async function recover(manual=true) {
+        if(!ready()||!shouldMark()||!state.updates||parser.mode==='off'||analysisTask)return;
+        const ctx=context(),a=reportTarget();
+        if(!a||ownRecord(a.i)?.repair)return;
+        const message=ctx.chat[a.i],primary=changeSet(message);
+        const last=lastConfirmed();
+        if(!manual&&parser.mode==='missing'&&primary&&!primary.issue&&acceptedPosition(primary,a.i))return;
+        const point=world?pointIn(world,last?.point):last?.point;
+        const candidates=point?selectContext({point,world,visible:itinerary().visible,places:Array.isArray(last?.places)?last.places:[],
+            settings:state,story:ctx.chat.slice(-3),turn:planValid(survey)?survey.result:null}).selected:[];
+        const input=recoveryInput({message,current:point?.name,player:ctx.name1,known:candidates.map(o=>o.name)});
+        if(!input){parser.note='没有可解析的正文。';render();return;}
+        const controller=new AbortController();
+        const job={a,controller};
+        analysisTask=job;
+        job.timer=setTimeout(()=>{
+            if(analysisTask===job){stopAnalysis(false,'解析超时，未更改地图。可手动重试。');render();}
+        },45000);
+        parser.note=input.shortened?'正在核对正文末尾 10000 字…':'正在核对本轮正文…';
+        render();
+        try{
+            const repair=await requestRecovery(ctx,parser.source,input,controller.signal);
+            if(analysisTask!==job||!analysisMatches(a))return;
+            if(repair)applyRecovery(a,repair);
+            else parser.note='返回的格式或出处不符，未更改地图。可补记或重试。';
+        }catch{
+            if(analysisTask===job&&analysisMatches(a))parser.note='解析请求未完成。请检查所选连接，或手动补记。';
+        }finally{
+            clearTimeout(job.timer);
+            if(analysisTask===job){
+                analysisTask=null;
+                if(!analysisMatches(a))parser.note='';
+                if(live())render();
+            }
+        }
+    }
+    function reportTarget(){
+        const chat=context().chat,m=chat.at(-1);
+        if(!state.updates||!m||m.is_user||m.is_system||!m.mes?.trim()||pendingSwipe(m))return null;
+        return {...anchor(chat),worldId,chatKey:id};
+    }
+    function addReport(target,name,statusText,source){
+        if(!ready()||!target)return '请重新打开地图。';
+        const now=reportTarget();
+        if(!now||target.chatKey!==id||target.worldId!==worldId||target.i!==now.i||target.mark!==now.mark)
+            return '回复版本已变化，请重新补记。';
+        const previous=state.reports.find(e=>e.i===now.i&&e.mark===now.mark);
+        const entry=previous||{i:now.i,mark:now.mark,off:0};
+        const {visible}=itinerary(),seen=new Set(visible.map(p=>p.id));
+        const here=lastConfirmed();
+        const candidates=world?visible:[here?.point,...(here?.places||[])].filter(Boolean);
+        const namesOf=p=>[p.name,...(p.aliases||[])].filter(Boolean);
+        const hidden=world?world.places.filter(p=>!seen.has(p.id)).flatMap(namesOf):[];
+        const error=editReport(entry,name,statusText,source,context().chat[now.i],candidates.flatMap(namesOf),hidden);
+        if(error)return error;
+        if(!previous)state.reports=[...state.reports,entry].slice(-reportLimit);
+        save();render();return '';
+    }
+    function rememberReports(i) {
+        if(!state.updates||!state.auto||state.locked||!Number.isInteger(i)||i<0)return;
+        const chat=context().chat;
+        const update=changeSet(chat[i]);
+        if(!update?.items.length)return;
+        const a=anchor(chat,i);
+        if(state.reports.some(e=>e.i===i&&e.mark===a.mark))return;
+        state.reports=[...state.reports,{...a,off:0}].slice(-reportLimit);
+        save();
+    }
+    function reviewReport(item){
+        if(!ready()||!state.updates||!item?.review||!item.mapped||item.ambiguous||item.ignored||
+            item.viewKey!==id||item.viewEpoch!==epoch||![0,1,2].includes(item.index))return;
+        const entry=ownRecord(item.i);
+        if(!entry||entry.mark!==item.mark||entry.off&(1<<item.index))return;
+        const original=updateAt(item.i)?.items?.[item.index];
+        if(!needsReview(original)||original.quote!==item.quote)return;
+        if(item.pending)entry.approved=(entry.approved||0)|(1<<item.index);
+        else entry.approved&=~(1<<item.index);
+        save();render();
+    }
+    function toggleReport(item) {
+        if(!ready()||!state.updates||!item||![0,1,2,3,4,5].includes(item.index))return;
+        const entry=state.reports.find(e=>item.i===e.i&&item.mark===e.mark);
+        if(!entry||!matches(context().chat,entry))return;
+        entry.off^=1<<item.index;
+        save();render();
+    }
+    function turnTag(i,savedNames) {
+        if(!state.marker)return null;
+        const chat=context().chat;
+        const update=state.updates&&updateAt(i);
+        const name=reportedPosition(update,chat[i-1],context().name1,knownNames(row(),savedNames));
+        return name?sceneResult(chat[i],savedNames,name):sceneResult(chat[i],savedNames);
+    }
+
+    // A query is scoped to a single player message and a single origin.
+    // It must not leak into a swipe, another chat, a changed map or a later goal.
+    let survey=null,planningSource='',planningTicket=null;
+    const originKey=p=>!p?'':world?[p.id,p.x,p.y].join('/'):coordinateKey(p);
+    function endSurvey(reset=false){
+        survey?.controller?.abort();
+        if(survey)clearTimeout(survey.timer);
+        survey=null;
+        if(reset)planningSource='';
+        planningTicket=null;
+    }
+    function configurePlanner(source){
+        if(!ready()||!state.adapt||source&&!analysisSources(context()).some(p=>p.id===source))return;
+        endSurvey();planningSource=source;render();
+    }
+    function planValid(job){
+        if(!job||survey!==job||!live()||!state.enabled||!state.adapt||state.locked&&!state.pin||worldId!==job.map)return false;
+        const chat=context().chat;
+        return matches(chat,job.anchor)&&job.anchor.i===chat.findLastIndex(m=>m.is_user&&!m.is_system)&&
+            job.origin===originKey(lastConfirmed()?.point);
+    }
+    async function prepareSearch(i,allowCloud){
+        const ctx=context(),chat=ctx.chat,m=chat[i];
+        if(!state.enabled||!state.adapt||!m?.is_user||m.is_system||i!==chat.length-1)return;
+        if(planValid(survey)&&survey.anchor.i===i)return;
+        endSurvey();
+        const last=row();
+        if(!last?.point||last.awaiting||itinerary().moving)return;
+        const here=world?pointIn(world,last.point):last.point;
+        const turn=chat.slice(-3).filter(m=>!m.is_system);
+        const plan=planFor(turn);
+        const source=allowCloud&&plan.complex?planningSource:'';
+        if(!source&&(!plan.goals.length||world||!state.maxRange||!provider.explore))return;
+        const controller=new AbortController();
+        const job={anchor:anchor(chat,i),map:worldId,origin:originKey(last.point),controller,pending:true};
+        survey=job;
+        const {visible}=itinerary();
+        render();
+        let expire;
+        const deadline=new Promise(resolve=>{
+            expire=resolve;
+            job.timer=setTimeout(()=>{controller.abort();resolve(null)},source?14500:4200);
+            controller.signal.addEventListener('abort',()=>resolve(null),{once:true});
+        });
+        try {
+            const request=planTurn(ctx,provider,{world,point:here,places:Array.isArray(last.places)?last.places:[],visible,
+                settings:state,story:turn,source,onPartial:data=>{job.partial=data}},controller.signal);
+            const result=await Promise.race([request,deadline]);
+            if(!planValid(job)||chat.length!==i+1)return;
+            job.result=result||job.partial||{plan,cloud:'检索超时，使用近处资料'};
+            if(!result&&job.partial)job.result={...job.partial,search:'水系核对超时，保留已查到的地点'};
+        }catch{
+            if(planValid(job))job.result={plan,cloud:'检索失败，使用近处资料'};
+        } finally {
+            clearTimeout(job.timer);expire(null);
+            if(survey===job){job.pending=false;if(live())render();}
+        }
+    }
+    // Keep narrative, card and coordinate scopes separate. A newly mentioned
+    // name is not automatically a pin, and a pin is not proof of arrival.
+    function positionContext(point,last,visible){
+        if(!point)return {note:'',conflict:''};
+        const ctx=context(),chat=ctx.chat,n=knownNames(last,names());
+        const safe=q=>q&&!state.pins.some(t=>!t.shared&&sameLabel(t.name,q))&&(!world||!world.places.some(p=>!visible.some(v=>v.id===p.id)&&
+            [p.name,...p.aliases].some(v=>q.includes(v))))?label(q,30):'';
+        let card='',story='';
+        const latest=chat.at(-1);
+        const moved=latest?.is_user&&last.i===chat.length-1&&last.source!=='手动';
+        for(let i=chat.length-1;i>=Math.max(0,chat.length-6);i--){
+            const m=chat[i];if(m.is_system)continue;
+            if(!card&&!pendingSwipe(m))card=safe(cardLabel(m.variables?.[m.swipe_id??0],n));
+            if(!m.is_user){
+                if(moved||i<chat.length-3||pendingSwipe(m))break;
+                const parsed=turnTag(i,n);
+                if(parsed?.stay||parsed?.waiting)break;
+                const prose=detectScene(m,ctx.name1,n);
+                const explicit=prose&&prose!=='途中'&&!referenceSpec(prose)?prose:parsed?.name;
+                if(explicit&&explicit!=='途中'&&!referenceSpec(explicit))story=safe(explicit);
+                // Never turn a prior scene into the current one after a move.
+                break;
+            }
+        }
+        card=card||safe(cardLabel(storage.variables,n));
+        const same=q=>!q||q===point.name||point.aliases?.includes(q)||samePoint(aliasFor(q)?.point,point,world);
+        if(same(card)&&same(story))return {note:'',conflict:''};
+        const parts=[story?'正文场景：'+story:'',card?'卡片地名：'+card:''].filter(Boolean);
+        return {card,story,conflict:'地图参照：'+point.name+' · '+parts.join(' · ')+'。各自保留，不推断移动。',
+            note:'\n'+parts.join('，')+'。方位距离从地图参照点算，不代表已移动。',
+            short:'\n'+parts.join('，')+'。未推断移动。'};
+    }
     function render() {
         if (disposed) return;
         const ctx = context(), available = !!live();
+        if(suggestion && (!available || suggestion[1].i!==ctx.chat.length-1 || suggestion.some(a=>!matches(ctx.chat,a))))cancel();
         const missing=local() && !world && !loading;
         const enabled=available && state.enabled && (!local()||!!world);
         const current=available && (!local()||world)?row():undefined;
@@ -124,52 +410,162 @@ export function session(context, provider, paint, library) {
         const point=world?revealedPoint(world,pointIn(world,last?.point),visible):local()?undefined:last?.point;
         const story=ctx.chat?.slice(-3).filter(m=>!m.is_system)??[];
         const atPoint=enabled && !awaiting && point;
-        const selected=!atPoint?[]:world?nearbyWorld(world,point,visible,state.range,state.count,story)
-            :Array.isArray(last.places)?selectNearby(point,last.places,state.radius,state.count,story):[];
+        const activeSurvey=planValid(survey)?survey:null;
+        let {selected,plan,base,extendedTo}=atPoint?selectContext({
+            point,world,visible,places:Array.isArray(last.places)?last.places:[],story,settings:state,turn:activeSurvey?.result,
+        }):{selected:[],plan:{goals:[]}};
+        const original=selected;
+        const pins=enabled?allowedPins(state,world,visible,journey.visited):[];
+        const shareable=atPoint?sharedPins(pins,point,world,plan,story,state):[];
+        const maxNotes=Math.min(105,state.budget-78);
+        const usedPins=[];
+        const protectedSite=p=>p.focus||p.requestedSide||plan.pair?.includes(p.name)||isRelevant(p,plan);
+        const directed=!!(plan.goals.length||plan.picks?.length||selected.some(p=>p.focus));
+        let remaining=selected;
+        for(const pin of shareable){
+            if(usedPins.length>=3)break;
+            const attached=remaining.find(p=>findPin([pin],p,world));
+            if(directed&&!pin.here&&pin.score<6&&!(pin.access&&attached&&protectedSite(attached)))continue;
+            if(plan.idle&&!pin.here&&!pin.access)continue;
+            const extra=!pin.here&&!attached;
+            let next=remaining;
+            if(extra&&remaining.length+usedPins.filter(t=>t.extra).length>=state.count){
+                const index=remaining.findLastIndex(p=>(!protectedSite(p)||pin.score===10&&!p.focus&&!p.requestedSide)&&!usedPins.some(t=>findPin([t],p,world)));
+                if(index<0)continue;
+                next=remaining.filter((_,i)=>i!==index);
+            }
+            const proposed=[...usedPins,{...pin,extra}];
+            if(pinLines(proposed,next,maxNotes,world).included.length<proposed.length)continue;
+            usedPins.push(proposed.at(-1));remaining=next;
+        }
+        const personal=pinLines(usedPins,remaining,maxNotes,world);
+        if(personal.text)selected=remaining;
+        const forModel=atPoint?contextPoint(world,point,visible,selected,state):point;
+        const display=atPoint&&(!state.sendNature||!state.sendCulture||!state.sendTransport)?selectContext({
+            point,world,visible,places:Array.isArray(last.places)?last.places:[],story,turn:activeSurvey?.result,
+            settings:{...state,sendNature:true,sendCulture:true,sendTransport:true},
+        }).selected:original;
+        const position=atPoint?positionContext(point,last,visible):{note:'',conflict:''};
         const environment=atPoint && !world ? last.environment : null;
         const facts=Array.isArray(environment?.lines)?environment.lines.filter(f=>typeof f?.text==='string').slice(0,20):[];
         const relief=wantsRelief() && environment?.relief || null;
-        const links=environment?.links;
-        let background='';
-        const share=enabled && route && state.sendTrip;
-        if (atPoint && world) {
-            const stops=share && route.authored?new Set(route.legs.map(l=>l.to.id)):null;
-            let hint='';
-            if(share) {
-                // Prefer the first nearby result over extra itinerary detail.
-                for (const n of [1,0]) {
-                    const minimum=worldSummary(world,point,selected.slice(0,n),state.budget,false,state.fog,stops).length;
-                    hint=tripHint(route,false,Math.min(135,state.budget-minimum-1),journey.plan?.transfer);
-                    if(hint)break;
+        const extended=activeSurvey?.result?.links;
+        const links=extended?{...extended,...environment?.links}:environment?.links;
+        const activeUpdates=enabled&&state.updates;
+        const reports=activeUpdates?collectReports(state.reports,ctx.chat,world,visible,
+            [point,...(Array.isArray(last?.places)?last.places:[]),...facts].filter(Boolean),matches):[];
+        for(const item of reports)if(item.review){item.viewKey=id;item.viewEpoch=epoch}
+        const recent=ctx.chat.length-1-(ctx.chat.at(-1)?.is_user?1:0);
+        const target=activeUpdates?reportTarget():null;
+        const latest=target&&state.auto&&!state.locked?updateAt(target.i):null;
+        const missingRecord=target&&state.markerUsed&&!latest&&!analysisTask&&state.auto&&!state.locked&&
+            !reports.some(r=>r.manual&&r.i===target.i&&!r.ignored);
+        const conflict=position.conflict;
+        const issue=reports.some(r=>r.pending&&!r.ignored)?'有设施损毁的描述待核。确认前仅提示通行待核。':latest?.issue||(latest?.proof&&!acceptedPosition(latest,target.i)?
+            '在场依据与位置不符，已按正文核对。':missingRecord?'本轮未附地理变化，有需要可补记。':'');
+        const allowed=r=>{
+            if(personal.included.some(t=>t.access&&[t.name,t.original].some(n=>sameLabel(n,r.name))&&
+                ['通行','中断','受限'].includes(r.status)))return false;
+            if(state.pins.some(t=>!t.shared&&sameLabel(t.name,r.name)&&!sameLabel(t.point.name,r.name)))return false;
+            const site=(world?visible:last?.places)?.find?.(p=>p.name===r.name);
+            return exposed(site||r,state);
+        };
+        const notes=atPoint?personal.text+reportLines(reports.filter(allowed),forModel,selected,story,Math.min(105,state.budget-84)-personal.text.length,{...state,worldId,recent}):'';
+        function describe(budget,point) {
+            let background='';
+            const share=enabled && route && state.sendTrip;
+            if (atPoint && world) {
+                const stops=share && route.authored?new Set(route.legs.map(l=>l.to.id)):null;
+                let hint='';
+                if(share) {
+                    const access=state.sendEnvironment ? accessNote(point).length : 0;
+                    // Prefer the first nearby result over extra itinerary detail.
+                    for (const n of [1,0]) {
+                        const minimum=worldSummary(world,point,selected.slice(0,n),budget,false,state.fog,stops).length;
+                        hint=tripHint(route,false,Math.min(135,budget-minimum-access-1),journey.plan?.transfer);
+                        if(hint)break;
+                    }
                 }
+                const remaining=budget-(hint?hint.length+1:0);
+                background=worldSummary(world,point,selected,remaining,state.sendEnvironment,state.fog,hint?stops:null);
+                if(hint) background+='\n'+hint;
+            } else if (atPoint) {
+                const opts={infoWater:state.infoWater&&state.sendNature,infoLand:state.infoLand,
+                    infoRoads:state.infoRoads&&state.sendTransport,infoTerrain:state.infoTerrain&&state.sendNature,sendEnvironment:state.sendEnvironment,links,relief,plan};
+                background=summary(point,selected,budget,facts,opts);
+                const hint=share?tripHint(route,false,Math.min(105,budget-60)):'';
+                if (hint) {
+                    const lines=background.split('\n');
+                    const protect=Math.max(2,lines.findIndex(line=>line.includes('通行须核实'))+1);
+                    while(lines.length>protect && lines.join('\n').length+1+hint.length>budget)lines.pop();
+                    if(lines.join('\n').length+1+hint.length<=budget)background=[...lines,hint].join('\n');
+                }
+            } else if(share && awaiting==='途中') {
+                background=tripHint(route,true,budget);
             }
-            const remaining=state.budget-(hint?hint.length+1:0);
-            background=worldSummary(world,point,selected,remaining,state.sendEnvironment,state.fog,hint?stops:null);
-            if(hint) background+='\n'+hint;
-        } else if (atPoint) {
-            const opts={infoWater:state.infoWater,infoLand:state.infoLand,infoRoads:state.infoRoads,
-                infoTerrain:state.infoTerrain,sendEnvironment:state.sendEnvironment,links,relief};
-            background=summary(point,selected,state.budget,facts,opts);
-            const hint=share?tripHint(route,false,Math.min(105,state.budget-60)):'';
-            if (hint) {
-                const lines=background.split('\n');
-                while(lines.length>2 && lines.join('\n').length+1+hint.length>state.budget)lines.pop();
-                if(lines.join('\n').length+1+hint.length<=state.budget)background=[...lines,hint].join('\n');
+            return background;
+        }
+        // Protect actual geography before optional prose. If the reduced
+        // allowance would lose a named landmark, water barrier or access
+        // condition, first drop the hint and compact the explanatory labels.
+        const hint=atPoint?spatialHint(world,plan,selected,reports,state,story):'';
+        const split=position.note;
+        const baseLimit=plan.idle&&state.adapt&&!split&&!notes&&!route?Math.min(128,state.budget):state.budget;
+        const initial=describe(baseLimit,forModel); // Reference for constraints that must survive compaction.
+        const focus=selected.find(p=>p.focus);
+        const protect=text=>(!focus||!initial.includes(focus.name)||text.includes(focus.name))&&
+            (!personal.text||split||selected.every(p=>!protectedSite(p)||!initial.includes(p.name)||text.includes(p.name)))&&
+            (!initial.includes('通行须核实')||text.includes('通行须核实'))&&
+            (!initial.includes('通行注记')||text.includes('通行注记')||notes);
+        const center=extra=>{
+            if(!extra||!forModel?.note)return forModel;
+            const fresh=reports.filter(r=>!r.ignored&&r.source==='亲见'&&(extra.includes(r.name+'（'+r.status)||
+                r.pending&&extra.includes(r.name+'（通行待核')));
+            if(personal.text&&extra.includes(personal.text))
+                for(const t of personal.included)if(t.access)fresh.push({name:t.original||t.name,status:'受限'});
+            const note=forModel.note.split(/(?<=[。！？!?])/u).filter(line=>!fresh.some(r=>
+                ['通行','受限','中断'].includes(r.status)&&line.includes(r.name)&&(accessNote({note:line})||/有船|渡船|帆船|船只|班船|班车|航班|航线|通向/.test(line)))).join('');
+            return note===forModel.note?forModel:{...forModel,note};
+        };
+        let background=initial;
+        if(atPoint&&(split||notes||hint)){
+            const combinations=[
+                [split,notes,hint],[split,notes,''],[position.short,notes,''],
+                [position.short,'',''],['',notes,''],
+            ];
+            const handled=new Set();
+            for(const [distinction='',changes,relation] of combinations){
+                const tail=distinction+changes+(relation?'\n'+relation:'');
+                if(!tail||handled.has(tail))continue;
+                handled.add(tail);
+                const room=baseLimit-tail.length;
+                if(room<44||split&&!distinction)continue;
+                let text=describe(room,center(changes));
+                if(!protect(text))continue;
+                if(relation&&selected.slice(0,2).some(p=>initial.includes(p.name)&&!text.includes(p.name)))continue;
+                if(relation&&plan.pair?.some(n=>!text.includes(n)))continue;
+                if(split)text=text.replace('当前位置：','地图参照：');
+                if(text.length<=room){background=text+tail;break;}
             }
-        } else if(share && awaiting==='途中') {
-            background=tripHint(route,true,state.budget);
+            if(split&&!background.includes('地图参照：')){
+                // Even unusually long names must not misrepresent the anchor.
+                background=initial.replace('当前位置：','地图参照：');
+            }
         }
         prompt(background);
         const saved=enabled && awaiting && !moving ? choicesFor(current?.choices,visible) : [];
         const offered = !searching && !pending && !results.length && dismissed!==current && saved.length>0;
         const notice = offered ? (current.indirect?'回复未标明终点，可能已到「'+awaiting+'」。请确认。':'请确认「'+awaiting+'」的位置') : status;
-        paint({ ...state, available, enabled, point, selected, background, status:notice,dirty,
+        paint({ ...state, pins, available, enabled, point, selected, display, background, status:notice,dirty,reports,issue,conflict,reportTarget:target,signals:reportSignals(reports),
             local:local(),worldId,world,loading,missing,journey,visible,route,moving,chatKey:id,
             elevation:wantsRelief(),relief,links,
             results:offered?saved:results, pending:offered?awaiting:pending, searching, awaiting,
             choiceCount:saved.length, canRestore:!!saved.length && !offered && !searching,
             pendingKey:awaiting ? [current.i,current.mark,awaiting].join('/') : '',
-            markerAvailable:markerAvailable(), markerRule:shouldMark() ? TAG_RULE : '', environment,facts,
+            planning:{source:planningSource,available:enabled?analysisSources(ctx):[],busy:!!activeSurvey?.pending,
+                goals:plan.goals,base,extendedTo,note:[activeSurvey?.result?.cloud,activeSurvey?.result?.search].filter(Boolean).join(' · ')},
+            analysis:{...parser,available:activeUpdates?analysisSources(ctx):[],busy:!!analysisTask,done:!!latest?.repaired},
+            markerAvailable:markerAvailable(), markerRule:shouldMark()&&!standalone() ? rule() : '', environment,facts,
             city:cityOf(point),
             source: last?.source, failed: last?.failed, title: available ? String(ctx.name2 || '当前聊天') : '请先打开聊天' });
     }
@@ -243,6 +639,7 @@ export function session(context, provider, paint, library) {
         task = null;
         active = null;
         searching = false;
+        suggestion=null;
         status = pending = '';
         results = [];
     }
@@ -252,6 +649,8 @@ export function session(context, provider, paint, library) {
     }
     function load() {
         stopWriting();
+        endSurvey(true);
+        stopAnalysis(true);
         releaseWaiters();
         cancel();
         dirty=false;
@@ -291,6 +690,8 @@ export function session(context, provider, paint, library) {
     }
     function useWorld(next) {
         if(!live() || (next && !mapId(next.id)))return;
+        endSurvey((next?.id||'')!==worldId);
+        stopAnalysis((next?.id||'')!==worldId);
         ++epoch;
         releaseWaiters();
         cancel();
@@ -349,7 +750,9 @@ export function session(context, provider, paint, library) {
         state.log=log.slice(-maxEvents);
     }
     function plan(to,mode='步行',speed=null,direct=false) {
-        if (!ready() || state.locked || row()?.awaiting || !isPoint(to,world))return;
+        if(!ready())return;
+        to=pinPoint(to);
+        if (state.locked || row()?.awaiting || !isPoint(to,world))return;
         const from=row()?.point;
         if(!from || samePoint(from,to,world))return;
         const {visible,moving}=itinerary();
@@ -400,6 +803,13 @@ export function session(context, provider, paint, library) {
         dismissed = null;
         const trail = state.trail.filter(r => r.i <= a.i && (r.i !== a.i || r.mark !== a.mark));
         const entry = { i: a.i, mark: a.mark, ...data };
+        // A card-only bootstrap or a corroborated correction should not
+        // count as two arrivals at the same message.
+        if (!a.refresh && (a.source==='变量'||data.source==='变量')) {
+            const prior=state.trail.findLast(r=>r.i===a.i && r.mark===a.mark);
+            if(prior?.point&&prior.source!=='手动')
+                state.log=state.log.filter(r=>!r.point||r.i!==a.i||r.mark!==a.mark);
+        }
         if(data.point && !a.refresh) {
             const last=state.log.findLast(r=>r.point && r.i<=a.i && matches(context().chat,r));
             if(!samePoint(last?.point,data.point,world)) remember(a,{point:compact(data.point)});
@@ -478,7 +888,10 @@ export function session(context, provider, paint, library) {
     }
 
     async function setPoint(p, source = '手动', a) {
-        if (!ready() || !isPoint(p,world)) return;
+        if(!ready())return;
+        p=pinPoint(p);
+        if(!isPoint(p,world))return;
+        if(!a){stopAnalysis();endSurvey();}
         a ??= anchor(context().chat);
         if (world) {
             cancel();
@@ -500,6 +913,17 @@ export function session(context, provider, paint, library) {
         }
     }
 
+    function showSites(ids) {
+        if(!ready()||!world||!Array.isArray(ids))return;
+        const visible=new Map(itinerary().visible.map(p=>[p.id,p]));
+        const current=row()?.point;
+        if(validXY(current)&&!current.id)visible.set(undefined,current);
+        for(const t of visiblePins())visible.set('#'+t.id,asChoice(t));
+        cancel();
+        results=[...new Set(ids)].map(id=>visible.get(id)).filter(Boolean);
+        status=results.length?'此处有多个标注，选择后可核对坐标。':'';
+        render();
+    }
     function localSearch(q,automatic,a) {
         const current=row(), chat=context().chat;
         const {visible,journey}=itinerary();
@@ -522,6 +946,16 @@ export function session(context, provider, paint, library) {
         if (!q) return;
         a ??= anchor(context().chat);
         if (automatic && (state.locked || !state.auto)) return;
+        const personal=state.pins.find(t=>sameLabel(q,t.name));
+        if(personal){
+            const t=visiblePins().find(p=>p.id===personal.id);
+            if(!t)return;
+            if(automatic){
+                if(!t.shared&&!sameLabel(t.point.name,t.name))return;
+                return setPoint(t.point,'标注',a);
+            }
+            cancel();results=[asChoice(t)];status='查看本聊天的标注';render();return;
+        }
         const saved=aliasFor(q);
         if (saved) {
             if (automatic) return setPoint(saved.point,'别名 · '+saved.name,a);
@@ -597,8 +1031,18 @@ export function session(context, provider, paint, library) {
         }
     }
 
+    function turnGoal(i,previous) {
+        const chat=context().chat;
+        if(!previous?.point||previous.i>=i||!chat[i-1]?.is_user||!chat[i]||chat[i].is_user||chat[i].is_system)return;
+        const trip=itinerary();
+        if(trip.moving)return;
+        const target=world?nearbyWorld(world,pointIn(world,previous.point),trip.visible,state.range,1,[chat[i-1]])[0]:
+            selectNearby(previous.point,Array.isArray(previous.places)?previous.places:[],state.radius,1,[chat[i-1]])[0];
+        if(target?.focus)return target;
+    }
     function follow(i, force = false, supplied = '') {
         if (!ready()) return;
+        if(status===pinNotice)status=pinNotice='';
         const chat = context().chat;
         if (active && !matches(chat, active)) cancel();
         render();
@@ -607,10 +1051,25 @@ export function session(context, provider, paint, library) {
         const previous = row();
         const savedNames=names();
         const chatValue = variablePlace(storage.variables,savedNames);
-        const field = supplied || messagePlace(chat[i],savedNames) || (previousVariable !== chatValue ? chatValue : '');
+        const candidate = supplied || changedPlace(i,savedNames) || (previousVariable !== chatValue ? chatValue : '');
         previousVariable = chatValue;
+        const anchorPoint=lastConfirmed();
+        const fromCard=anchorPoint?.source==='变量';
+        const corroborated=state.updates&&acceptedPosition(updateAt(i),i);
+        const canIdentify=!world||!candidate||worldMatches(world,candidate,itinerary().visible).length===1;
+        const separate=!!anchorPoint?.point&&(!fromCard||corroborated&&corroborated!==candidate||!canIdentify);
+        // MVU is a different coordinate vocabulary. Once a map point has
+        // independent evidence, keep both labels and resolve movement from
+        // actual arrivals, not from a late card-only snapshot.
+        const together=candidate&&state.updates&&updateAt(i);
+        // Two matching labels can disambiguate a witnessed action in an
+        // unnamed interior. Neither can make a bystander's arrival our own.
+        const supported=together?.proof&&candidate===together.position&&
+            reportedPosition({...together,named:true},chat[i-1],context().name1,knownNames(previous,savedNames))&&
+            (world?worldMatches(world,candidate,itinerary().visible):previous?.places?.filter(p=>p.name===candidate))?.length===1;
+        const field=(!separate||supported)?candidate:'';
         if (!force && previous?.i === i && previous.mark === a.mark && (!field || previous.source === '手动')) return;
-        const tag = !field && state.marker ? sceneResult(chat[i],savedNames) : null;
+        const tag = !field ? turnTag(i,savedNames) : null;
         if (tag?.stay || (tag?.waiting==='未知' && previous?.awaiting)) return;
         let transitTarget;
         const prose = !field && (!tag || tag.waiting==='途中') ?
@@ -627,12 +1086,11 @@ export function session(context, provider, paint, library) {
             if (!tag?.name || tag.name===last?.name || sameStation(last,stationParts(tag.name))) return;
         }
         const name = field || tag?.name || prose;
-        if(!name && !tag && state.marker && !world && !chat[i]?.is_user && chat[i-1]?.is_user
-            && previous?.point && Array.isArray(previous.places) && !itinerary().moving) {
-            const target=selectNearby(previous.point,previous.places,state.radius,1,[chat[i-1]])[0];
-            if(target?.focus && possibleArrival(chat[i-1],chat[i],context().name1,target.name)) {
+        if(!name && !tag) {
+            const target=turnGoal(i,previous);
+            if(target && possibleArrival(chat[i-1],chat[i],context().name1,target.name)) {
                 cancel();
-                record(a,{awaiting:target.name,source:'待核实',indirect:true,choices:[shortPoint(target)]});
+                record(a,{awaiting:target.name,source:'待核实',indirect:true,choices:[compact(target)]});
                 return;
             }
         }
@@ -646,20 +1104,34 @@ export function session(context, provider, paint, library) {
         if (!force && previous?.awaiting === name && previous.i === i && previous.mark === a.mark) return;
         return search(name, true, { ...a, automatic: true, query: name, source: field ? '变量' : tag ? '回合标记' : '剧情' });
     }
-    function scan(knownOnly=false) {
+    function scan(knownOnly=false,manual=false) {
         if (!ready() || state.locked || !state.auto) return;
         const { chat, name1 } = context();
         const savedNames=names();
-        const field = messagePlace(chat.at(-1),savedNames) || variablePlace(storage.variables,savedNames);
+        const field = changedPlace(chat.length-1,savedNames) || variablePlace(storage.variables,savedNames);
         const permitted=value=>!knownOnly || (world && worldMatches(world,value).length>0);
         if (field && permitted(field)) return follow(chat.length - 1, true, field);
+        if (manual && row()?.indirect && row().i===chat.length-1) {
+            cancel();dismissed=null;render();return;
+        }
         const known=knownNames(row(),savedNames);
         for (let i = chat.length - 1; i >= Math.max(0, chat.length - 6); i--) {
-            const tag=state.marker && sceneResult(chat[i],savedNames);
-            const value=messagePlace(chat[i],savedNames) || tag?.name || tag?.waiting || (!tag && detectScene(chat[i],name1,known));
+            const tag=turnTag(i,savedNames);
+            if(manual && tag?.stay && row()?.point)return;
+            const value=changedPlace(i,savedNames) || tag?.name || tag?.waiting || (!tag && detectScene(chat[i],name1,known));
             if (value) {
                 if (permitted(value)) return follow(i,true);
                 return;
+            }
+            if(manual && !knownOnly && !tag && i===chat.length-1) {
+                const target=turnGoal(i,row());
+                if(target&&canSuggest(chat[i-1],chat[i],target.name)){
+                    cancel();
+                    suggestion=[anchor(chat,i-1),anchor(chat,i)];
+                    results=[compact(target)];pending=target.name;
+                    status='上轮目的地「'+target.name+'」尚未确认抵达。当前位置保持不变。';
+                    render();return;
+                }
             }
         }
         if(knownOnly)return;
@@ -681,15 +1153,44 @@ export function session(context, provider, paint, library) {
         if(!ready())return;
         if (itinerary().moving) cancelPlan();
         if (!row()?.awaiting) return;
+        stopAnalysis();
         const last = lastConfirmed();
         if (!last) return;
         cancel();
         write(anchor(context().chat), last.point, '手动', last.places, last.failed,last.environment);
     }
+    function visiblePins(){
+        const {visible,journey}=itinerary();
+        return allowedPins(state,world,visible,journey.visited);
+    }
+    function pinTarget(p) {
+        if(!ready()||!isPoint(p,world))return null;
+        const existing=findPin(visiblePins(),p,world);
+        if(p.pinId&&!existing)return null;
+        const point=existing?.point||publicPoint(p,local());
+        return {key:id,epoch,map:worldId,id:existing?.id||'',point,
+            initial:existing||suggest(point,local())};
+    }
+    let pinNotice='';
+    function applyPin(target,fields){
+        if(!ready()||target?.key!==id||target.map!==worldId||target.epoch!==epoch)
+            return '已切换聊天或地图，请重新选择地点。';
+        const {visible,journey}=itinerary();
+        const err=changePin(state,world,visible,journey.visited,target,fields);
+        if(err)return err;
+        endSurvey();status=pinNotice=fields?(fields.shared?'已保存，在附近或相关时提供给模型。':'已保存为仅自己看。'):'已移除本聊天的标注。';
+        results=[];pending='';save();render();return '';
+    }
+    function pinPoint(p){
+        if(!p?.pinId)return p;
+        return visiblePins().find(r=>r.id===p.pinId)?.point;
+    }
+
     function addAlias(value){
         if(!ready()||!row()?.point)return '请先确认当前位置';
         const name=aliasName(value);
         if(!name)return '请用 1 到 18 个字、字母或数字命名，避开状态词';
+        if(state.pins.some(t=>sameLabel(t.name,name)))return '已有同名标注。';
         if(aliasFor(name))return '该别名已存在。要更换位置，请先移除旧别名。';
         if(state.aliases.length>=40)return '已保存 40 个别名，请先移除不用的地点';
         state.aliases=[...state.aliases,{name,point:compact(row().point)}];
@@ -701,10 +1202,12 @@ export function session(context, provider, paint, library) {
         save();render();
     }
     function set(key, value) {
-        if (!live() || !['enabled','locked','auto','marker','radius','count','budget','sendEnvironment','range','fog','tracks','sendTrip','elevation','infoWater','infoRoads','infoLand','infoTerrain'].includes(key)) return;
-        if (key === 'marker' && value && !markerAvailable()) return;
+        if (!live() || !['enabled','locked','auto','marker','updates','radius','count','budget','sendEnvironment','range','fog','tracks','sendTrip','elevation','infoWater','infoRoads','infoLand','infoTerrain','adapt','maxRange','sendNature','sendTransport','sendCulture'].includes(key)) return;
+        if (['marker','updates'].includes(key) && value && !markerAvailable()) return;
         if (key !== 'enabled' && key !== 'auto' && !state.enabled) return;
         if (key==='fog' && itinerary().moving) return;
+        if(['enabled','auto','locked','radius','range','fog','adapt','maxRange','sendNature','sendCulture','sendTransport'].includes(key))
+            endSurvey(!value&&['enabled','adapt','auto'].includes(key));
         if (key==='elevation') {
             if(local() || !provider.relief || searching)return;
             if(value)elevationChats.add(id);else elevationChats.delete(id);
@@ -718,6 +1221,9 @@ export function session(context, provider, paint, library) {
             state.pin = value ? current : null;
         }
         if (['enabled','auto','marker','locked','radius','fog'].includes(key)) cancel();
+        if((!value&&['marker','enabled','auto','updates'].includes(key))||key==='locked'&&value)stopAnalysis(true);
+        if(key==='updates'&&value)state.marker=true;
+        if(key==='marker'&&!value)state.updates=false;
         state[key] = value;
         state = stateFor(state,local());
         if (!state.enabled) provider.clear();
@@ -737,8 +1243,11 @@ export function session(context, provider, paint, library) {
     function clear() {
         if (!live()) return;
         cancel();
+        stopAnalysis(true);
+        endSurvey(true);
         state.trail = [];
         state.log = [];
+        state.reports = [];
         state.locked = false;
         state.pin = null;
         provider.clear();
@@ -751,24 +1260,79 @@ export function session(context, provider, paint, library) {
         ctx.eventSource.on(events[key], fn);
         hooks.push(() => ctx.eventSource.removeListener(events[key], fn));
     }
+    function reconcileVariable(){
+        if(!live()||!state.enabled||!state.auto||!state.updates||state.locked||loading||!world&&local())return;
+        const chat=context().chat,i=chat.length-1;
+        if(pendingSwipe(chat[i])||!chat[i]||chat[i].is_user||chat[i].is_system)return;
+        const savedNames=names();
+        const current=variablePlace(storage.variables,savedNames);
+        const field=changedPlace(i,savedNames)||(current!==previousVariable?current:'');
+        if(field)void follow(i,false,field);
+    }
+    // In ST 1.19 streaming can announce GENERATION_ENDED before
+    // MESSAGE_RECEIVED. MVU can also emit an intermediate render as it
+    // appends its footer. Accept both orders, only once for this request.
+    function finishAnalysis(){
+        const ticket=armed;
+        if(!ticket?.ended||!ticket.reply||events.CHARACTER_MESSAGE_RENDERED&&!ticket.rendered)return;
+        clearTimeout(ticket.timer);
+        armed=null;
+        const now=reportTarget();
+        if(!now||now.i!==ticket.reply.i||now.chatKey!==ticket.chatKey||now.worldId!==ticket.worldId||
+            !analysisMatches(now)||(context().chat[now.i].swipe_id??0)!==ticket.swipe||
+            analysisBody(context().chat[now.i].mes)!==ticket.body)return;
+        reconcileVariable();
+        void recover(false);
+    }
+    on('CHARACTER_MESSAGE_RENDERED', i=>{
+        if(!armed?.reply||armed.reply.i!==Number(i))return;
+        armed.rendered=true;
+        finishAnalysis();
+    });
     on('CHAT_CHANGED', load);
     on('APP_READY', load);
     on('GENERATION_AFTER_COMMANDS', async (type, opts, dryRun) => {
+        // The host's token-count preview can run between a real arm and
+        // MESSAGE_SENT. A dry run must neither create nor erase that arm.
         if (dryRun) return;
+        planningTicket=null;
         storyTurn = false;
         if (!ready() && !await afterRestore()) return;
+        if(!['quiet','impersonate'].includes(type)&&!opts?.quiet_prompt)stopAnalysis();
+        reconcileVariable();
         storyTurn = [undefined,'','normal','regenerate','swipe','continue'].includes(type) && !opts?.quiet_prompt;
+        if(storyTurn&&[undefined,'','normal'].includes(type)&&!opts?.automatic_trigger&&state.adapt&&planningSource)
+            planningTicket={id,worldId,index:context().chat.length};
         render();
     });
     on('CHAT_COMPLETION_PROMPT_READY', data => {
         if (!live() || data?.dryRun || !(state.markerUsed || storage?.[KEY]?.atlas?.markerUsed || (state.enabled && state.marker))) return;
         const request = storyTurn && shouldMark();
-        prepareScenePrompt(data,request);
+        prepareScenePrompt(data,request&&!standalone()&&rule());
+        if(request&&state.updates&&['missing','separate'].includes(parser.mode)&&Array.isArray(data?.chat)&&data.chat.length){
+            clearTimeout(armed?.timer);
+            const chat=context().chat;
+            armed={chatKey:id,worldId,min:Math.max(0,chat.length-(chat.at(-1)?.is_user?0:1))};
+        }
         if (request && !state.markerUsed) {state.markerUsed=true;save();}
     });
-    on('GENERATION_ENDED', () => {storyTurn = false;});
+    on('GENERATION_ENDED', () => {
+        planningTicket=null;
+        if(storyTurn)reconcileVariable();
+        storyTurn=false;
+        if(armed&&!armed.ended){
+            const ticket=armed;
+            ticket.ended=true;
+            ticket.timer=setTimeout(()=>{if(armed===ticket)armed=null},12000);
+            ticket.timer.unref?.();
+            finishAnalysis();
+        }
+    });
     on('MESSAGE_SENT', async i => {
         if (!ready() && !await afterRestore()) return;
+        if(analysisTask)stopAnalysis();
+        const ticket=planningTicket;
+        planningTicket=null;
         const update = follow(i);
         // Bound additional wait on the user's send. Late results apply on the next turn.
         if (update) {
@@ -776,37 +1340,57 @@ export function session(context, provider, paint, library) {
             try { await Promise.race([update, new Promise(resolve => { timer = setTimeout(resolve, 1800); })]); }
             finally { clearTimeout(timer); }
         }
+        if(!live()||!state.enabled)return;
+        const allow=ticket&&ticket.id===id&&ticket.worldId===worldId&&ticket.index===i;
+        await prepareSearch(i,!!allow);
     });
     for (const event of ['MESSAGE_RECEIVED','MESSAGE_EDITED','MESSAGE_UPDATED','MESSAGE_SWIPED']) {
         on(event, async i => {
             if (!ready() && !await afterRestore()) return;
             const chat = context().chat;
             if (event==='MESSAGE_SWIPED' || event==='MESSAGE_EDITED') {
+                endSurvey();
                 dismissed=null;
                 if (!active || !matches(chat,active)) cancel();
             }
+            if(analysisTask&&!analysisMatches(analysisTask.a))stopAnalysis();
+            if(event==='MESSAGE_SWIPED'||event==='MESSAGE_EDITED')parser.note='';
+            if(event==='MESSAGE_SWIPED'&&pendingSwipe(chat[i])){render();return;}
+            if(event==='MESSAGE_RECEIVED'&&armed&&armed.chatKey===id&&armed.worldId===worldId&&i===chat.length-1&&i>=armed.min){
+                armed.reply=reportTarget();
+                armed.swipe=chat[i]?.swipe_id??0;
+                armed.body=analysisBody(chat[i]?.mes);
+            }
+            rememberReports(i);
             if (i === chat.length - 1) void follow(i);
             else render();
+            if(event==='MESSAGE_RECEIVED')finishAnalysis();
         });
     }
     on('MESSAGE_DELETED', () => {
         if (!ready()) return;
         cancel();
+        stopAnalysis();
+        endSurvey();
         state.trail = state.trail.filter(r => r.i < context().chat.length);
         state.log = state.log.filter(r => r.i < context().chat.length);
+        state.reports=state.reports.filter(r=>r.i<context().chat.length);
         save();
         render();
     });
-    on('GENERATION_STOPPED', () => { storyTurn=false; cancel(); render(); });
+    on('GENERATION_STOPPED', () => { storyTurn=false; endSurvey();stopAnalysis();cancel(); render(); });
     load();
     return {
-        set, scan, clear, refresh, search, setPoint, keepPrevious,addAlias,removeAlias,
-        useWorld,plan,depart,arrive,cancelPlan,flush,
+        set, scan, clear, refresh, search, showSites, setPoint, pinTarget, applyPin, keepPrevious,addAlias,removeAlias,
+        useWorld,plan,depart,arrive,cancelPlan,flush,toggleReport,reviewReport,addReport,
+        configurePlanner,analysis,recover:()=>recover(true),cancelRecovery(){stopAnalysis(false,'已取消，未采用返回结果。');render();},
         dismiss() { cancel(); dismissed=row(); render(); },
         restoreChoices() { if (ready() && !searching) { cancel(); dismissed=null;render(); } },
         dispose() {
             disposed = true;
             stopWriting();
+            endSurvey(true);
+            stopAnalysis(true);
             ++epoch;
             elevationChats.clear();
             releaseWaiters();

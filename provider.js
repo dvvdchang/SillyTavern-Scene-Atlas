@@ -10,13 +10,13 @@ export function createProvider(request = fetch, base = 'https://photon.komoot.io
     async function query(path, params, signal, nearby = false, force = false) {
         const url = new URL(path, base);
         for (const [key,value] of Object.entries(params)) url.searchParams.set(key, value);
-        if (nearby) for (const tag of tags) url.searchParams.append('osm_tag', tag);
+        if (nearby) for (const tag of Array.isArray(nearby)?nearby:tags) url.searchParams.append('osm_tag', tag);
         const cached = cache.get(url.href);
         if (!force && cached?.until > Date.now()) return cached.points;
         const delay = nextRequest - Date.now();
+        nextRequest=Math.max(Date.now(),nextRequest)+1050;
         if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
         signal.throwIfAborted();
-        nextRequest = Date.now() + 1050;
         const timeout = AbortSignal.timeout(8000);
         let data;
         try {
@@ -49,6 +49,14 @@ export function createProvider(request = fetch, base = 'https://photon.komoot.io
             const all = await query('reverse', { ...pos, radius: radius / 1000, limit: 80 }, signal, true, force);
             return all.filter(p => relative(point, p).distance <= radius)
                 .map(({name, lat, lon, kind, type, city, region, area}) => ({ name, lat, lon, kind, type, city, region, area }));
+        },
+        // One purpose-filtered search. No chat text or generated names
+        // become Photon parameters. Never replace the normal local sample.
+        async explore(point,radius,filters,signal) {
+            if(!valid(point)||!Array.isArray(filters)||!filters.length||!Number.isFinite(radius)||radius<=0||radius>30000)return [];
+            const pos={lat:point.lat.toFixed(6),lon:point.lon.toFixed(6)};
+            const all=await query('reverse',{...pos,radius:radius/1000,limit:40},signal,filters);
+            return all.filter(p=>relative(point,p).distance<=radius);
         },
         async reverse(point, signal) {
             const places = await query('reverse', { lat: point.lat.toFixed(6), lon:point.lon.toFixed(6), radius: 0.15, limit: 1 }, signal);

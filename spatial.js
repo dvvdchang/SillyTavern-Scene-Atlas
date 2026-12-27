@@ -49,7 +49,8 @@ export function sceneGeometry(point,radius) {
         const links=Object.create(null);
         const nearby=places.filter(p=>Number.isFinite(p?.lat)&&Number.isFinite(p?.lon)).map(p=>({p,q:xy(point,p)}))
             .filter(v=>dist(v.q,origin)<=radius+1);
-        const bridgePins=nearby.filter(v=>/(?:桥|橋|[bB]ridge)$/.test(v.p.name));
+        const bridgePins=nearby.filter(v=>v.p.type==='bridge'||/(?:桥|橋|[bB]ridge)$/.test(v.p.name));
+        const spans=new Map();
         const candidates=new Map();
         // A bridge near the player alone is insufficient. Its line must
         // actually cross a named watercourse in this sample.
@@ -58,17 +59,31 @@ export function sceneGeometry(point,radius) {
                 const hit=segmentHit(b.a,b.b,f.a,f.b);
                 if(!hit)continue;
                 const distance=dist(hit,origin);
-                if(distance>radius || (candidates.get(f.name)?.distance??Infinity)<=distance)continue;
-                let pin=null,best=65;
-                for(const v of bridgePins) {
-                    const gap=dist(v.q,hit);
-                    if(gap<best){best=gap;pin=v.p;}
+                if(distance>radius)continue;
+                const close=bridgePins.map(v=>({p:v.p,gap:dist(v.q,hit)})).filter(v=>v.gap<60).sort((a,b)=>a.gap-b.gap);
+                const nearest=close[0];
+                const distinct=close.find(v=>v.p.name!==nearest?.p.name);
+                const pin=nearest&&(!distinct||distinct.gap-nearest.gap>15)?nearest.p:null;
+                if(pin&&nearest.gap<=45&&(!b.name||b.name===pin.name)) {
+                    // A named attraction and its bridge structure can be
+                    // separate map features less than a metre apart. Give
+                    // both the same evidence without joining distant names.
+                    for(const {p,gap} of close){
+                        if(p.name!==pin.name||gap>45||relative(pin,p).distance>8)continue;
+                        const id=coordinateKey(p);
+                        if(!spans.has(id))spans.set(id,new Set());
+                        spans.get(id).add(f.name);
+                    }
                 }
+                if((candidates.get(f.name)?.distance??Infinity)<=distance)continue;
                 const loc=pin||{lat:point.lat-hit.y/111195,lon:point.lon+hit.x/(111195*Math.cos(point.lat*Math.PI/180))};
                 const near=relative(point,loc);
                 candidates.set(f.name,{name:label(pin?.name,22)||b.name||'跨水桥位',...near});
             }
         }
+        // A nearby name by itself is insufficient. Refuse ambiguous
+        // names and confluences; never treat a crossing as an open route.
+        for(const [id,waters] of spans)if(waters.size===1)links[id]={spans:[...waters][0]};
         for (const {p,q} of nearby) {
             if(dist(q,origin)<12 || bridgePins.some(v=>v.p===p))continue;
             function crossing(data) {

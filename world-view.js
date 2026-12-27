@@ -1,5 +1,6 @@
 import {clamp, meters} from './geo.js';
 import {reach} from './world.js';
+import {asChoice,findPin} from './pins.js';
 
 function drawing(canvas,w,h) {
     const scale=Math.min(2,window.devicePixelRatio||1);
@@ -38,6 +39,42 @@ export function onlineTrail(canvas,data,xy,w,h) {
     if(!canvas.hidden)drawJourney(drawing(canvas,w,h),data,xy);
 }
 
+// Group in screen pixels only. Keep the exact anchor of the highest priority
+// pin (current location first), not an average position in map coordinates.
+export function groupSites(pins) {
+    const groups=[];
+    const gap=pins.length>90?56:pins.length>38?36:19;
+    for(const pin of pins) {
+        let closest,limit=gap*gap;
+        for(const g of groups) {
+            const d=(g.at.x-pin.at.x)**2+(g.at.y-pin.at.y)**2;
+            if(d<limit){closest=g;limit=d;}
+        }
+        if(closest)closest.members.push(pin.p);
+        else groups.push({...pin,members:[pin.p]});
+    }
+    return groups;
+}
+
+export function markReport(el,model,point,members=[point]) {
+    const mine=members.map(p=>findPin(model.pins,p,model.world)).find(Boolean);
+    if(mine){
+        el.dataset.personal=mine.id;
+        el.title=(el.title||point.name)+' · ★ '+[mine.name,mine.access].filter(Boolean).join(' · ');
+        el.setAttribute('aria-label',el.title);
+    }
+    if(!model.signals?.size)return;
+    let signal,at;
+    for(const site of members){
+        const next=model.signals.get(site.name);
+        if(next&&(!signal||next.score>signal.score)){signal=next;at=site;}
+    }
+    if(!signal)return;
+    el.dataset.report=signal.icon;
+    el.title=(el.title||point.name)+' · '+(members.length>1?at.name+' ':'')+'剧情'+signal.text;
+    el.setAttribute('aria-label',el.title);
+}
+
 export function paperMap(host,pick) {
     const $=name=>host.querySelector(name);
     const root=$('.paper'), image=$('.paper img'), canvas=$('.paper canvas'), sites=$('.sites');
@@ -71,35 +108,68 @@ export function paperMap(host,pick) {
         }
         drawJourney(pen,data,xy);
         sites.replaceChildren();
-        const occupied=[];
-        function marker(p,css,caption,order) {
+        const occupied=[],pins=[];
+        function project(p,css,caption,order) {
             const exact=xy(p);
             if (exact.x<0||exact.y<0||exact.x>x*2||exact.y>y*2)return;
             const at={x:clamp(exact.x,15,x*2-15),y:clamp(exact.y,16,y*2-20)};
-            if (at.y<82 && at.x<Math.min(386,x*2-62)) at.y=82;
             if (at.y<212 && at.x>x*2-70) at.x=x*2-70;
+            // Moving out from under the zoom controls can put a pin behind
+            // the search box on narrow screens. Check the final x position.
+            if (at.y<82 && at.x<Math.min(386,x*2-62)) at.y=82;
+            if (at.x<112)at.y=Math.min(at.y,Math.max(82,y*2-45));
+            pins.push({p,css,caption,order,exact,at});
+        }
+        function marker({p,css,caption,order,exact,at,members}) {
             if (at.x!==exact.x || at.y!==exact.y)line(pen,[exact,at],v=>v,'#2c6456',[],1);
             const btn=document.createElement('button');btn.type='button';btn.className='site '+css;
             btn.style.left=at.x+'px';btn.style.top=at.y+'px';
-            btn.title=caption;btn.setAttribute('aria-label',caption);
-            const pin=document.createElement('b');pin.textContent=order||'';btn.append(pin);
-            const width=Math.min(124,caption.length*13+18);
-            if (caption && (css.includes('current-site')||!occupied.some(b=>Math.abs(b.y-at.y)<33 && Math.abs(b.x-at.x)<(b.width+width)/2))) {
-                const name=document.createElement('span');name.textContent=caption;btn.append(name);
-                const controls=at.y<210?65:0;
-                const shift=clamp(at.x,width/2+5,2*x-width/2-5-controls)-at.x;
-                name.style.left='calc(50% + '+shift+'px)';
-                if(at.y>2*y-56)name.className='above';
-                occupied.push({...at,width});
+            const grouped=members.length>1,current=css.includes('current-site');
+            const prominent=current||order;
+            btn.title=grouped?(prominent?caption+' · ':'')+'查看此处 '+members.length+' 个地点':caption;
+            btn.setAttribute('aria-label',btn.title);
+            markReport(btn,data,p,members);
+            const pin=document.createElement('b');btn.append(pin);
+            if(grouped) {
+                btn.classList.add('site-group');
+                btn.dataset.count=String(members.length);
+                if(prominent){
+                    const more=document.createElement('i');more.textContent='+'+(members.length-1);btn.append(more);
+                } else pin.textContent=members.length+'处';
             }
-            btn.onclick=()=>pick(p);sites.append(btn);
+            if(order)pin.textContent=order;
+            const width=Math.min(124,caption.length*13+18);
+            if (caption && (current || ((prominent||(!grouped&&pins.length<=38))&&
+                !occupied.some(b=>Math.abs(b.y-at.y)<33 && Math.abs(b.x-at.x)<(b.width+width)/2)))) {
+                const name=document.createElement('span');name.textContent=caption;
+                const controls=at.y<210?65:0;
+                const placements=at.y>2*y-56?[-25,25]:[25,-25];
+                for(const dy of placements){
+                    const cy=at.y+dy;
+                    if(cy<12||cy>2*y-12||(cy<72&&at.x<386))continue;
+                    const cx=clamp(at.x,width/2+5,2*x-width/2-5-controls);
+                    if(groups.some(g=>g.at!==at&&Math.abs(g.at.x-cx)<width/2+15&&Math.abs(g.at.y-cy)<25))continue;
+                    name.style.left='calc(50% + '+(cx-at.x)+'px)';
+                    if(dy<0)name.className='above';
+                    btn.append(name);
+                    occupied.push({...at,width});
+                    break;
+                }
+            }
+            btn.onclick=()=>pick(p,grouped?members.map(m=>m.id):null);sites.append(btn);
         }
         const visited=new Set(data.journey.visited.map(p=>p.id));
-        if(data.point)marker(data.point,'current-site',data.point.name||'当前位置');
+        if(data.point)project(data.point,'current-site',data.point.name||'当前位置');
         const selected=new Map(data.selected.map((p,i)=>[p.id,i+1]));
         const other=data.visible.filter(p=>p.id!==data.point?.id)
             .sort((a,b)=>(selected.get(a.id)??99)-(selected.get(b.id)??99));
-        for (const p of other) marker(p,(visited.has(p.id)?'visited ':'')+(selected.has(p.id)?'suggested':''),p.name,selected.get(p.id));
+        for (const p of other) project(p,(visited.has(p.id)?'visited ':'')+(selected.has(p.id)?'suggested':''),p.name,selected.get(p.id));
+        for(const t of data.pins||[]){
+            if(t.point.id||findPin([t],data.point,world))continue;
+            project({...asChoice(t),id:'#'+t.id},'personal-site',t.name);
+        }
+        const groups=groupSites(pins);
+        for(const group of groups)marker(group);
         if (preview) {
             const pos=xy(preview);
             const target=document.createElement('i');target.className='target';
@@ -120,7 +190,7 @@ export function paperMap(host,pick) {
         if(zoom===1)center={x:0.5,y:0.5};
         draw();
     }
-    const excluded=e=>e.target.closest('button,a,.search,.confirm,.results');
+    const excluded=e=>e.target.closest('button,a,.search,.confirm,.results,.pin-report');
     function span() {
         const [a,b]=pointers.values();
         return Math.max(1,Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY));
@@ -154,7 +224,7 @@ export function paperMap(host,pick) {
     }
     listen(host,'pointerup',release);listen(host,'pointercancel',release);
     listen(host,'wheel',e=>{
-        if (!active||excluded(e)) return;
+        if (!active||(excluded(e)&&!e.target.closest('.site'))) return;
         e.preventDefault();const rect=host.getBoundingClientRect();
         zoomAt(zoom*(e.deltaY<0?1.22:1/1.22),e.clientX-rect.left,e.clientY-rect.top);
     },{passive:false});

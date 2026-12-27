@@ -1,4 +1,8 @@
 import { session, radii } from './session.js';
+import { caps } from './survey.js';
+import { findPin } from './pins.js';
+import { panelHtml, pinPanel } from './pin-panel.js';
+import { reportTypes } from './updates.js';
 import { createProvider } from './provider.js';
 import { mapView } from './map.js';
 import { layerMenu } from './map-menu.js';
@@ -54,34 +58,64 @@ function panel() {
     '<button type="button" class="world-fit" hidden>全图</button><button class="layer-toggle" type="button" aria-label="地图图层" aria-expanded="false">'+svg('layers')+'<span class="map-mode">标准</span></button>' +
     '<button class="basemap-note" hidden role="status"></button>' +
     '<button class="tile-error" hidden>底图未加载 · 重试</button>' +
-    '<div class="confirm" hidden><div><strong></strong><small></small></div><button class="mark-world" hidden>标注</button><button class="plan" hidden>规划</button><button class="primary choose">设为当前位置</button>' +
+    '<div class="pin-report" hidden><span></span><button type="button">取消</button></div>'+
+    '<div class="confirm" hidden><div><strong></strong><small></small></div><button class="pin-place" type="button">标注</button><button class="mark-world" hidden>编辑原图</button><button class="plan" hidden>规划</button><button class="primary choose">设为当前位置</button>' +
     icon('cancel','x','取消选点') + '</div>' +
-    '<span class="scale"></span><div class="credit"><span class="custom-credit" hidden></span>' +
+    '<div class="google-credit" hidden><b aria-label="Google Maps">Google Maps</b><span class="google-providers"></span></div>'+
+    '<span class="scale"></span><div class="credit"><span class="point-credit" hidden>行迹标注与地点</span><span class="custom-credit" hidden></span>' +
     '<span class="vector-credit"><a href="https://openfreemap.org/" rel="noopener noreferrer" target="_blank">OpenFreeMap</a> · <a href="https://openmaptiles.org/" rel="noopener noreferrer" target="_blank">© OpenMapTiles</a> · </span>' +
     '<a class="osm-credit" href="https://www.openstreetmap.org/copyright" rel="noopener noreferrer" target="_blank">© OpenStreetMap</a></div></section>' +
     '<aside><section class="current"><div class="row"><span class="descriptor">' + svg('pin') + '<span class="source">当前位置</span></span>' +
     '<label class="switch"><input type="checkbox" data-setting="locked"><i></i>锁定</label></div>' +
-    '<div class="row"><h2 class="name"></h2>'+icon('bookmarks','bookmark','地点别名')+'</div><p class="address"></p>' +
+    '<div class="row"><h2 class="name"></h2>'+icon('bookmarks','bookmark','本聊天标注与别名')+'</div><p class="address"></p>' +
     '<div class="notice" role="status" hidden></div><button class="keep" hidden>仍在原地</button> <button class="restore" hidden>查看候选</button></section>' +
     '<div class="row tabs"><button class="places active">附近<span></span></button><button class="journey">行旅</button><button class="environment">环境</button><button class="preview">模型背景</button>' +
     icon('refresh','refresh','刷新周边') + '</div><section class="list"></section>' +
-    '<section class="summary" hidden><pre></pre><small></small></section><section class="land-info" hidden></section><section class="journey-info" hidden></section>' +
+    '<section class="summary" hidden><div class="row preview-options"><small></small><button class="change-prefs">调整筛选</button></div><div class="plan-note" hidden></div><pre></pre><details class="format-hint" hidden><summary></summary><code></code></details></section><section class="land-info" hidden></section><section class="journey-info" hidden></section>' +
     '<footer><select class="range" aria-label="附近范围" data-setting="radius"></select><select class="world-range" aria-label="图上范围" data-setting="range" hidden></select><button class="scan">' + svg('compass') + '识别剧情</button></footer></aside></main>' +
     '<div class="world-shade" hidden><input class="map-file" type="file" accept=".png,.jpg,.jpeg,.webp,.json" hidden><section class="world-sheet" role="dialog" aria-modal="true" aria-labelledby="world-title"></section></div>' +
     '<section class="prefs layer-sheet" hidden><div class="row"><h3>地图图层</h3>'+icon('layer-close','x','关闭图层')+'</div>' +
     '<div class="base-choices"></div><div class="show-choices"></div><small class="show-hint"></small>' +
+    '<form class="google-form" hidden><strong>Google Maps 卫星图</strong>'+
+    '<small>可选，需开通计费的 Map Tiles API，按图块可能收费。只显示影像，地点和模型背景仍使用行迹的数据。</small>'+
+    '<label class="key-label">浏览器密钥<input class="google-key" type="password" autocomplete="off" maxlength="160" spellcheck="false" placeholder="只在本页临时使用" required></label>'+
+    '<label>使用地区<input class="google-region" aria-label="使用地区" maxlength="2" inputmode="text" required></label>'+
+    '<label class="switch"><input type="checkbox" class="google-hidpi" checked><i></i>高分辨率图块</label>'+
+    '<label class="switch"><input type="checkbox" class="google-roads"><i></i>叠加 Google 道路与地名</label>'+
+    '<small>会向 Google 发送视野范围和网站来源。请限制密钥可用网站和接口。切卡、更换底图、停用或刷新后清除。'+
+    '<a target="_blank" rel="noopener noreferrer" href="https://developers.google.com/maps/documentation/tile/usage-and-billing">查看计费说明</a></small>'+
+    '<small class="google-error" role="alert"></small><div class="row"><button type="button" class="google-cancel">取消</button><button class="primary" type="submit">启用 Google 影像</button></div></form>'+
     '<div class="sources-row"><button class="edit-sat">配置卫星图</button><button class="edit-terrain">配置地形图</button><button class="source-clear">清除图源</button></div>' +
     '<form class="source-form" hidden><strong class="source-title"></strong><small>填入有权使用的 HTTPS XYZ 图片模板和署名。只在本页保留。浏览区域会发送给该服务。</small>' +
     '<input aria-label="图源地址" class="source-url" type="password" autocomplete="off" maxlength="1800" placeholder="https://…/{z}/{x}/{y}.png" required>' +
     '<input aria-label="图源署名" class="source-credit" placeholder="地图提供方署名" maxlength="100" required><small class="source-error" role="alert"></small>' +
     '<div class="row"><button type="button" class="source-cancel">取消</button><button class="primary">应用图源</button></div></form></section>' +
-    '<section class="prefs alias-sheet" hidden><div class="row"><h3>本聊天的地点别名</h3>'+icon('alias-close','x','关闭别名')+'</div>' +
+    panelHtml+
+    '<section class="prefs alias-sheet" hidden><div class="row"><h3>标注与别名</h3>'+icon('alias-close','x','关闭标注与别名')+'</div>' +
+    '<div class="pin-header row"><strong class="pin-counter"></strong><button class="pin-current" type="button">标注此处</button></div>'+
+    '<div class="label-list"></div><strong>地点别名</strong>'+
     '<small class="alias-for"></small><form class="alias-form"><input aria-label="地点别名" placeholder="家、公司、学校…" maxlength="18" required><button class="primary">保存</button></form><small class="alias-error" role="alert"></small>' +
     '<div class="alias-list"></div><small>别名和位置随聊天保存。提取别名时直接使用已记住的坐标。</small></section>' +
-    '<section class="prefs settings" hidden><h3>本聊天设置</h3><label class="switch"><input type="checkbox" data-setting="auto"><i></i>自动识别剧情位置</label>' +
+    '<form class="prefs report-sheet" hidden><div class="row"><h3>补记本轮见闻</h3>'+icon('report-close','x','取消补记')+'</div>'+
+    '<small>只影响这条回复所在的分支，不会更改原文、移动角色或添加坐标。</small>'+
+    '<input class="report-name" aria-label="补记地点" placeholder="正文里的地名或已知地点" maxlength="30" required>'+
+    '<label>地理变化<select class="report-status"></select></label>'+
+    '<label>消息来源<select class="report-source"><option>亲见</option><option>传闻</option></select></label>'+
+    '<small class="report-error" role="alert"></small><button type="submit" class="primary save-report">保存见闻</button></form>'+
+    '<section class="prefs settings" hidden><div class="row prefs-head"><h3>本聊天设置</h3><button class="primary done">完成</button></div><label class="switch"><input type="checkbox" data-setting="auto"><i></i>自动识别剧情位置</label>' +
     '<small>直接从正文、位置栏和已有变量识别地点，无需额外模型。遇到同名或远距离跳转时，请手动确认。</small>' +
     '<label class="switch"><input type="checkbox" data-setting="marker"><i></i>主模型标记最终位置</label>' +
     '<small class="marker-help"></small>' +
+    '<label class="switch"><input type="checkbox" data-setting="updates"><i></i>同步剧情地理变化</label>'+
+    '<small>同时启用位置记录。在「环境」核对亲见和传闻，可忽略、补记或手动落图。默认随剧情更新。</small>'+
+    '<div class="analysis-options" hidden><label>地理补解析<select class="analysis-mode" aria-label="地理补解析"><option value="off">关闭</option><option value="manual">仅手动</option><option value="missing">漏报或无效时补一次</option><option value="separate">每轮独立解析</option></select></label>'+
+    '<label class="analysis-connection">解析连接<select class="analysis-source" aria-label="解析连接"></select></label>'+
+    '<small class="analysis-help"></small></div>'+
+    '<label class="switch adapt-control"><input type="checkbox" data-setting="adapt"><i></i>按本轮需求找地点</label>'+
+    '<div class="planner-options"><label>扩查上限<select data-setting="maxRange" aria-label="扩查上限"></select></label>'+
+    '<small class="planner-range"></small>'+
+    '<label>发送前筛选<select class="planner-source" aria-label="发送前筛选"></select></label>'+
+    '<small class="planner-help"></small></div>'+
     '<label class="switch"><input type="checkbox" data-setting="sendEnvironment"><i></i>把地理环境发给模型</label>' +
     '<small class="send-geo-help">下列选项控制模型收到的资料。地图图层只影响你看到的底图。</small>' +
     '<div class="geo-options"><div class="geo-filters">' +
@@ -91,10 +125,14 @@ function panel() {
     '<label><input type="checkbox" data-setting="infoTerrain">山峰与高程</label></div>' +
     '<label class="switch"><input type="checkbox" data-setting="elevation"><i></i>读取地表高程</label>' +
     '<small>仅本页当前聊天。开启后向 AWS 请求附近的 Mapzen 高程图块。图块用于估计地面高低，不提供楼层或可通行路线。</small></div>' +
+    '<div class="poi-options"><strong>提供给模型的附近地点</strong><div class="geo-filters">'+
+    '<label><input type="checkbox" data-setting="sendNature">自然地标</label>'+
+    '<label><input type="checkbox" data-setting="sendTransport">交通设施</label>'+
+    '<label><input type="checkbox" data-setting="sendCulture">人文与生活</label></div></div>'+
     '<label>附近地点上限<select data-setting="count"></select></label>' +
     '<label>背景字数上限<select data-setting="budget"></select></label>' +
     '<small>设置和最近的定位记录随聊天保存。附近数据为地图服务返回的样本，距离不代表实际路线。</small>' +
-    '<button class="clear">清空本聊天定位记录</button><button class="primary done">完成</button></section></dialog>';
+    '<button class="clear">清空本聊天定位记录</button></section></dialog>';
 }
 
 let destroy;
@@ -124,16 +162,33 @@ export function activate() {
     const dialog = $('dialog'), prefs = $('.settings'), form = $('.search'), input = $('input[type=search]');
     const setting = key => $('[data-setting="' + key + '"]');
     for (const n of radii) setting('radius').add(new Option('周围 ' + meters(n), n));
+    for (const n of caps) setting('maxRange').add(new Option(n?meters(n):'仅附近',n));
     for (const n of ranges) setting('range').add(new Option(n===1?'全图范围':'图宽 '+Math.round(n*100)+'% 内',n));
     for (let n = 1; n <= 12; n++) setting('count').add(new Option(n + ' 个', n));
     for (const n of [120, 150, 200, 240, 300, 400, 500]) setting('budget').add(new Option(n + ' 字', n));
 
-    let draft = null, model, app, currentTab = 'places', confirming = false, saveTimer;
+    const editor=$('.report-sheet');
+    for(const value of reportTypes)$('.report-status').add(new Option(value,value));
+    let reportAt=null;
+    function closeReport(){reportAt=null;editor.hidden=true;}
+    $('.report-close').onclick=closeReport;
+    editor.onsubmit=e=>{
+        e.preventDefault();
+        const problem=app.addReport(reportAt,$('.report-name').value,$('.report-status').value,$('.report-source').value);
+        $('.report-error').textContent=problem;
+        if(!problem){closeReport();$('.land-info').scrollTop=0;}
+    };
+    let draft = null, marking=null, model, app, currentTab = 'places', confirming = false, saveTimer;
     const buttons = [];
     const layout = () => map.update(model, draft, dialog.open);
     const layers = layerMenu(root,ctx,reset=>map.changeStyle(reset));
     const library=createLibrary(get);
-    function closeSheets() {prefs.hidden=true;layers.hide();$('.alias-sheet').hidden=true;}
+    function closeSheets() {stopMarking();closeReport();personal.close();prefs.hidden=true;layers.hide();$('.alias-sheet').hidden=true;}
+    const personal=pinPanel(root,{
+        app:()=>app,closeSheets,
+        show:p=>{draft=p;closeSheets();app.dismiss();$('main').scrollTop=0;},
+        done:()=>{draft=null;input.value='';paint(model);},
+    });
     const worlds=worldPanel(root,library,{
         data:()=>model,prepare:closeSheets,
         update:world=>{draft=null;app.useWorld(world);},
@@ -147,12 +202,27 @@ export function activate() {
     const chooseMap=()=>{if(worlds.isOpen())worlds.hide();else worlds.catalog();};
     $('.atlas-open').onclick=chooseMap;
     $('.welcome-import').onclick=chooseMap;
-    const map = mapView($('.map'), p => {
-        draft = p;
-        app.dismiss();
+    const map = mapView($('.map'), (p,group) => {
+        if(personal.open())return;
+        if(marking) {
+            if(p.id||group){$('.pin-report span').textContent='此处已有标注，请点空白处添加「'+marking.name+'」。';return;}
+            const suggestion=marking.name;
+            stopMarking();
+            worlds.place({...p,suggestion});
+            return;
+        }
+        draft = group?null:p;
+        if(group)app.showSites(group);
+        else app.dismiss();
         if (matchMedia('(max-width: 720px)').matches) $('main').scrollTop = 0;
     },layers.options,layers.display);
+    function stopMarking(){
+        marking=null;
+        $('.pin-report').hidden=true;
+    }
+    $('.pin-report button').onclick=stopMarking;
     function reset() {
+        closeReport();stopMarking();personal.close();
         worlds.hide();
         draft = null;
         confirming = false;
@@ -217,16 +287,125 @@ export function activate() {
         source.target='_blank';source.rel='noopener noreferrer';
         body.append(source);
     }
+    function renderReports(data,body) {
+        const reports=data.reports;
+        const count=reports.filter(r=>!r.ignored).length;
+        const trigger=$('.environment');
+        trigger.textContent=count?'环境 '+count:'环境';
+        trigger.classList.toggle('has-news',!!data.issue);
+        if(!data.updates||!data.enabled)return;
+        const section=node('section','','reports');
+        const top=node('div','','row');
+        top.append(node('strong','剧情见闻'),node('small',data.sendEnvironment?'与地图分开记录':'仅本地查看'));
+        if(data.reportTarget) {
+            const edit=node('button','补记','add-report');
+            edit.onclick=()=>{
+                closeSheets();
+                reportAt=data.reportTarget;
+                editor.reset();$('.report-error').textContent='';
+                editor.hidden=false;$('.report-name').focus();
+            };
+            top.append(edit);
+        }
+        section.append(top);
+        const parse=data.analysis;
+        if(parse.mode!=='off'){
+            const tools=node('div','','analysis-tools');
+            const action=node('button',parse.busy?'取消解析':parse.done?'已解析':'补解析本轮','analyze-now');
+            action.disabled=!parse.busy&&(!data.reportTarget||parse.done||data.locked||!data.auto);
+            action.onclick=()=>parse.busy?app.cancelRecovery():void app.recover();
+            const model=parse.available.find(v=>v.id===parse.source)?.label||'连接不可用';
+            tools.append(node('small',model),action);section.append(tools);
+            if(parse.note)section.append(node('div',parse.note,'analysis-note'));
+        }
+        if(data.issue&&!parse.busy&&!parse.done)section.append(node('div',data.issue,'report-issue'));
+        if(data.signals.size)section.append(node('small','图上  !  受阻或危险　?  待核　✓  通行或解除','report-key'));
+        if(!reports.length&&!data.issue)section.append(node('p','本聊天暂无地理变化。'));
+        for(const item of reports){
+            const row=node('div','','report'+(item.ignored?' ignored':''));
+            const heading=node('div','','report-title');
+            const source=node('span',item.source,item.source==='传闻'?'heard':'seen');
+            heading.append(source,node('b',item.name),node('span',item.pending?'通行待核':item.status,'condition'));
+            const meta=node('div','','report-meta');
+            const text='#'+item.i+(item.manual?' · 补记':item.supplement?' · 补解析':'')+(item.ambiguous?' · 同名待核':!item.mapped?' · 未定位':'')+(item.ignored?' · 已忽略':'');
+            meta.append(node('small',text));
+            if(!item.ignored&&!item.mapped&&!item.ambiguous&&data.world){
+                const pin=node('button','在图上标注','pin-new');
+                pin.onclick=()=>{
+                    draft=null;marking=item;app.dismiss();
+                    $('.pin-report span').textContent='请点地图空白处，标注「'+item.name+'」';
+                    $('.pin-report').hidden=false;$('main').scrollTop=0;
+                };
+                meta.append(pin);
+            }
+            if(item.review&&item.mapped&&!item.ignored&&!item.ambiguous){
+                const review=node('button',item.pending?'确认中断':'撤销确认','review-damage');
+                review.onclick=()=>app.reviewReport(item);
+                meta.append(review);
+            }
+            const toggle=node('button',item.ignored?'恢复':'忽略','toggle-report');
+            toggle.setAttribute('aria-label',toggle.textContent+'「'+item.name+'」的这条见闻');
+            toggle.onclick=()=>app.toggleReport(item);
+            meta.append(toggle);
+            row.append(heading);
+            if(item.quote)row.append(node('q',item.quote));
+            row.append(meta);section.append(row);
+        }
+        body.append(section);
+    }
+    function renderAnalysis(data) {
+        const {mode,source,available}=data.analysis;
+        const group=$('.analysis-options'),select=$('.analysis-mode'),connection=$('.analysis-source');
+        group.hidden=!data.updates;
+        if(group.hidden)return;
+        const same=Array.from(connection.options).length===available.length&&available.every((v,i)=>
+            connection.options[i].value===v.id&&connection.options[i].textContent===v.label);
+        if(!same)connection.replaceChildren(...available.map(o=>new Option(o.label,o.id)));
+        select.value=mode;
+        if(source)connection.value=source;
+        select.disabled=!available.length||data.locked||!data.auto||!data.markerAvailable;
+        connection.disabled=select.disabled;
+        $('.analysis-connection').hidden=!available.length;
+        const fee='每次解析额外发送本轮正文（最多末尾 10000 字）、玩家名和相关地名，可能计费。刷新、切卡或换图后关闭。';
+        const help=mode==='separate'?'主模型不再附加行迹指令，正常回复后单独解析一次。':
+            mode==='missing'?'同轮标记缺失或校验不通过时补一次。':mode==='manual'?'点「环境 → 补解析本轮」时才请求。':'默认不发额外请求。';
+        $('.analysis-help').textContent=!available.length?'可使用当前直连 DeepSeek 的 Flash，或在酒馆连接管理器保存一个聊天补全配置。':
+            help+fee;
+    }
+    function renderPlanner(data) {
+        const {source,available,goals,busy,note,extendedTo}=data.planning;
+        const select=$('.planner-source');
+        const options=[{id:'',label:'仅本地 · 不调用模型'},...available];
+        if(select.options.length!==options.length||options.some((o,i)=>select.options[i].value!==o.id||select.options[i].textContent!==o.label))
+            select.replaceChildren(...options.map(o=>new Option(o.label,o.id)));
+        select.value=options.some(o=>o.id===source)?source:'';
+        select.disabled=!available.length;
+        $('.planner-options').hidden=!data.adapt;
+        const unscaled=data.local&&!data.world?.widthKm;
+        setting('maxRange').disabled=!!(unscaled||data.local&&data.range===1);
+        $('.planner-range').textContent=unscaled?'这张图没有现实比例，仅按图宽筛选已知地点。':
+            data.local?'就近优先，缺少匹配时再查更远的已知标注。不联网查图。':
+            '只在附近缺少匹配地点时向 Photon 补查一次。按需求扩至 1、3、10 或 30 公里，不改变常用范围。';
+        $('.planner-help').textContent=!available.length?'仅本地筛选。可选用直连 DeepSeek 或酒馆的聊天补全连接。':
+            '选模型后，遇到复杂需求会额外发送本轮输入和候选地名、类别，可能计费。只在本页本聊天有效。';
+        const detail=data.adapt?[busy?'正在查找…':note,goals.length?'本轮关注'+goals.join('、'):'',
+            extendedTo?'补充范围至'+meters(extendedTo):''].filter(Boolean):[];
+        const label=$('.plan-note');
+        label.textContent=detail.join(' · ');
+        label.hidden=!detail.length;
+    }
     function renderEnvironment(data) {
         const body=$('.land-info');
         body.replaceChildren();
+        if(data.conflict)body.append(node('div',data.conflict,'report-issue'));
+        renderReports(data,body);
         if(data.world) {
             body.append(node('strong',data.world.name));
             if(data.point&&!data.awaiting) {
                 const p=data.point;
                 if(p.region)body.append(node('small','区域 · '+p.region));
                 if(Number.isFinite(p.elevationM))body.append(node('small','地图标注海拔 '+p.elevationM+' 米'));
-                body.append(node('p',p.note||'当前位置暂无说明。'));
+                body.append(node('p',p.note?(data.reports.length?'底图原注 · ':'')+p.note:'当前位置暂无说明。'));
                 if(p.id) {
                     const lines=data.world.routes.filter(r=>r.from===p.id||r.to===p.id);
                     for(const route of lines) {
@@ -286,6 +465,13 @@ export function activate() {
         clearTimeout(saveTimer);
         if (data.dirty && dialog.open) saveTimer=setTimeout(()=>void app.flush(),280);
         if (model && (model.pendingKey!==data.pendingKey || model.worldId!==data.worldId || model.fog!==data.fog)) draft=null;
+        if(marking&&(!data.world||!data.reports.some(i=>!i.ignored&&!i.mapped&&i.mark===marking.mark&&i.index===marking.index&&i.name===marking.name)))stopMarking();
+        if(reportAt&&(!data.reportTarget||reportAt.mark!==data.reportTarget.mark||reportAt.i!==data.reportTarget.i||
+            reportAt.chatKey!==data.chatKey||reportAt.worldId!==data.worldId))closeReport();
+        if(model&&(model.chatKey!==data.chatKey||data.local||!data.enabled))layers.forgetGoogle();
+        // Display filters and prompt filters are independent. Keep all
+        // available pins inspectable, even while excluding a category.
+        if(data.display!==data.selected)data={...data,selected:data.display};
         model = data;
         const badge=data.awaiting==='途中' ? '（途中）' : data.awaiting || data.results.length ? '（待选点）' : '';
         for (const b of buttons) b.lastElementChild.textContent = '行迹 · 剧情地图' + (data.enabled && !data.searching ? badge : '');
@@ -320,15 +506,19 @@ export function activate() {
             else field.value = value;
         }
         setting('locked').disabled = !data.point || Boolean(data.awaiting);
-        setting('marker').disabled = !data.auto || !data.markerAvailable;
+        setting('marker').disabled = setting('updates').disabled = !data.auto || !data.markerAvailable;
         $('.marker-help').textContent = !data.markerAvailable ? '需要酒馆的聊天补全模式和消息格式化接口。' :
-            '适合一轮经过多个地点。让主模型随回复附上玩家最终位置，聊天中隐藏标记。增加少量字数，不另发请求。锁定时暂停。';
+            data.analysis.mode==='separate'?'独立解析已接管位置记录。主模型只按角色卡要求写作。':
+            '主模型随回复标记玩家最终位置。聊天里隐藏标记，锁定时暂停。';
         const p = data.point;
+        renderAnalysis(data);
+        renderPlanner(data);
         renderEnvironment(data);
         paintJourney($('.journey-info'),data,app,p=>{draft=p;app.dismiss();$('main').scrollTop=0;},worlds.roads);
         renderAliases(data);
+        personal.render(data,draft);
         const travelling = data.awaiting === '途中';
-        $('.source').textContent = travelling ? '行程状态' : data.awaiting ? '待确认位置' : p ? '当前位置 · ' + data.source : '当前位置';
+        $('.source').textContent = travelling ? '行程状态' : data.awaiting ? '待确认位置' : p ? (data.conflict?'地图参照 · ':'当前位置 · ') + data.source : '当前位置';
         $('.name').textContent = data.awaiting || p?.name || '还没定位';
         $('.address').textContent = data.awaiting ? (p ? '上次定位在' + p.name + '，已暂停发送旧背景。' : '确认前不发送地图背景。') :
             data.world ? (p?[p.kind,data.world.name,xyName(p)].filter(Boolean).join(' · '):'点击地图标注地点或设为起点。') :
@@ -341,7 +531,7 @@ export function activate() {
         $('.refresh').hidden = data.local;
         $('.refresh').disabled = !p || data.searching || Boolean(data.awaiting);
         $('.scan').disabled = data.locked || !data.auto || data.searching;
-        $('.scan').title = data.locked ? '解除锁定后可识别剧情' : !data.auto ? '请在设置中开启自动定位' : '查看最近六条消息';
+        $('.scan').title = data.locked ? '解除锁定后可识别剧情' : !data.auto ? '请在设置中开启自动定位' : '核对最近六条消息，必要时列出上轮目的地供确认';
         $('.center').disabled = !p;
         $('.places span').textContent = ' ' + data.selected.length;
         $('.journey').classList.toggle('has-plan',!!data.route);
@@ -355,14 +545,22 @@ export function activate() {
             const elevation=data.local && Number.isFinite(place.elevationM)?'海拔'+Math.round(place.elevationM)+'米':
                 data.elevation && link?.rise?(link.rise>0?'地势高约':'地势低约')+Math.abs(link.rise)+'米':'';
             desc.append(node('strong', place.name),node('small',[place.kind,link?.water?'直线跨'+link.water:'',elevation].filter(Boolean).join(' · ')));
+            const annotation=findPin(data.pins,place,data.world);
+            if(annotation)desc.append(node('small','★ '+[annotation.name,annotation.access].filter(Boolean).join(' · '),'personal-summary'));
+            const update=data.signals.get(place.name);
+            if(update)desc.append(node('small',update.icon+' '+update.text,'place-report'));
             const distance = node('span','', 'away');
             distance.append(node('strong',place.display || meters(place.distance)),node('small', place.direction));
             btn.append(node('b', String(i+1),'num'),desc,distance);
             btn.onclick = () => { draft = place; app.dismiss(); $('main').scrollTop = 0; };
             list.append(btn);
         });
-        $('.summary pre').textContent = [data.background || '没有位置时，不向模型提供地图背景。',data.markerRule].filter(Boolean).join('\n\n');
-        $('.summary small').textContent = data.background.length + ' / ' + data.budget + ' 字' + (data.markerRule ? ' · 标记提示另计 ' + data.markerRule.length + ' 字' : ' · 随生成发送，不改聊天正文');
+        $('.summary pre').textContent = data.background || '没有位置时，不向模型提供地图背景。';
+        const format=$('.format-hint');
+        format.hidden=!data.markerRule;
+        format.querySelector('summary').textContent='附加的回合记录格式 · '+data.markerRule.length+' 字';
+        format.querySelector('code').textContent=data.markerRule;
+        $('.summary small').textContent = '地理背景 · '+data.background.length + ' / ' + data.budget + ' 字';
         tab(currentTab);
         const results = $('.results');
         results.replaceChildren();
@@ -377,8 +575,9 @@ export function activate() {
             for (const result of data.results) {
                 const item = node('button','','result');
                 const gap=Number.isFinite(result.away)?'距上次位置 '+meters(result.away):'';
-                item.append(node('strong',result.name),node('small',[kindName(result),gap,result.area||(data.local?xyName(result):pointName(result))].filter(Boolean).join(' · ')));
-                item.title=pointName(result);
+                const coordinates=data.local?xyName(result):pointName(result);
+                item.append(node('strong',result.name),node('small',[kindName(result),gap,result.area||coordinates].filter(Boolean).join(' · ')));
+                item.title=coordinates;
                 item.onclick = () => { draft = result; app.dismiss(); };
                 results.append(item);
             }
@@ -387,7 +586,7 @@ export function activate() {
         if (draft) {
             $('.confirm strong').textContent = draft.name || '地图选点';
             $('.confirm small').textContent = data.local?xyName(draft):pointName(draft);
-            $('.mark-world').hidden=!data.local;$('.mark-world').textContent=draft.id?'编辑':'标注';
+            $('.mark-world').hidden=!data.local||!!draft.pinId;$('.mark-world').textContent=draft.id?'改原图':'加到原图';
             $('.plan').hidden=!p || data.locked || !!data.awaiting || samePoint(p,draft,data.world);
             $('.choose').textContent=data.local?'定位到此':'设为当前位置';
         }
@@ -395,11 +594,13 @@ export function activate() {
     }
     form.onsubmit = e => {
         e.preventDefault();
+        stopMarking();
         if (!input.value.trim()) return;
         draft = null;
         input.blur();
         void app.search(input.value);
     };
+    $('.pin-place').onclick=()=>personal.edit(draft);
     $('.mark-world').onclick=()=>worlds.place(draft);
     $('.plan').onclick=()=>{
         const destination=draft;draft=null;input.value='';currentTab='journey';
@@ -428,7 +629,10 @@ export function activate() {
         reset();layout();
     };
     dialog.oncancel = e => {
+        if(personal.open()){e.preventDefault();personal.close();return;}
         if(worlds.isOpen()){e.preventDefault();worlds.hide();return;}
+        if(!editor.hidden){e.preventDefault();closeReport();return;}
+        if(marking){e.preventDefault();stopMarking();return;}
         if (!$('.layer-sheet').hidden || !$('.alias-sheet').hidden) {
             e.preventDefault();layers.hide();$('.alias-sheet').hidden=true;return;
         }
@@ -438,13 +642,13 @@ export function activate() {
             else { draft = null; app.dismiss(); }
         }
     };
-    $('.layer-toggle').onclick=()=>{prefs.hidden=true;$('.alias-sheet').hidden=true;layers.toggle();};
+    $('.layer-toggle').onclick=()=>{personal.close();closeReport();prefs.hidden=true;$('.alias-sheet').hidden=true;layers.toggle();};
     $('.bookmarks').onclick=()=>{
-        prefs.hidden=true;layers.hide();
+        personal.close();closeReport();prefs.hidden=true;layers.hide();
         $('.alias-sheet').hidden=false;
         $('.alias-error').textContent='';
         renderAliases(model);
-        if(!$('.alias-form').hidden)$('.alias-form input').focus();
+        $('.alias-sheet').scrollTop=0;
     };
     $('.alias-close').onclick=()=>{$('.alias-sheet').hidden=true;};
     $('.alias-form').onsubmit=e=>{
@@ -454,12 +658,25 @@ export function activate() {
         if (!error) field.value='';
     };
     $('.tune').onclick = () => {
+        personal.close();
+        stopMarking();closeReport();
         layers.hide();
         $('.alias-sheet').hidden=true;
         prefs.hidden = !prefs.hidden;
         confirming = false;
         $('.clear').textContent = '清空本聊天定位记录';
     };
+    $('.change-prefs').onclick=()=>{
+        closeSheets();
+        prefs.hidden=false;
+        confirming=false;
+        $('.clear').textContent='清空本聊天定位记录';
+        $('.adapt-control').scrollIntoView({block:'start'});
+    };
+    $('.planner-source').onchange=()=>app.configurePlanner($('.planner-source').value);
+    const chooseAnalysis=()=>app.analysis($('.analysis-source').value,$('.analysis-mode').value);
+    $('.analysis-mode').onchange=chooseAnalysis;
+    $('.analysis-source').onchange=()=>{if($('.analysis-mode').value!=='off')chooseAnalysis();};
     $('.done').onclick = () => { prefs.hidden = true; };
     $('.clear').onclick = () => {
         if (!confirming) {
@@ -468,7 +685,7 @@ export function activate() {
         } else { reset(); app.clear(); }
     };
     for (const name of ['places','environment','preview','journey']) $('.'+name).onclick=()=>tab(name);
-    $('.scan').onclick = () => { draft = null; void app.scan(); };
+    $('.scan').onclick = () => { draft = null; void app.scan(false,true); };
     $('.refresh').onclick = () => { draft = null; void app.refresh(); };
     for (const el of root.querySelectorAll('[data-setting]')) {
         el.onchange = () => {
@@ -477,7 +694,7 @@ export function activate() {
         };
     }
     const events = ctx.eventTypes || ctx.event_types;
-    const changed = () => { reset(); if (dialog.open) dialog.close(); };
+    const changed = () => { layers.forgetGoogle();reset(); if (dialog.open) dialog.close(); };
     ctx.eventSource.on(events.CHAT_CHANGED, changed);
     if (events.APP_READY) ctx.eventSource.on(events.APP_READY, mount);
     mount();
@@ -486,7 +703,7 @@ export function activate() {
         ctx.eventSource.removeListener(events.CHAT_CHANGED, changed);
         if (events.APP_READY) ctx.eventSource.removeListener(events.APP_READY, mount);
         clearTimeout(saveTimer);
-        worlds.hide();library.close();app.dispose();
+        layers.forgetGoogle();worlds.hide();library.close();app.dispose();
         dialog.onclose = null;
         if (dialog.open) dialog.close();
         map.close();
