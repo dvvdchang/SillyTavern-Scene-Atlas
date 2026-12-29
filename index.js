@@ -389,7 +389,7 @@ export function activate() {
         $('.planner-help').textContent=!available.length?'仅本地筛选。可选用直连 DeepSeek 或酒馆的聊天补全连接。':
             '选模型后，遇到复杂需求会额外发送本轮输入和候选地名、类别，可能计费。只在本页本聊天有效。';
         const detail=data.adapt?[busy?'正在查找…':note,goals.length?'本轮关注'+goals.join('、'):'',
-            extendedTo?'补充范围至'+meters(extendedTo):''].filter(Boolean):[];
+            extendedTo&&!note.includes(meters(extendedTo))&&!note.startsWith('沿用上轮')?'补充范围至'+meters(extendedTo):''].filter(Boolean):[];
         const label=$('.plan-note');
         label.textContent=detail.join(' · ');
         label.hidden=!detail.length;

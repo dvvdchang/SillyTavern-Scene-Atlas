@@ -1,4 +1,5 @@
-import {goals,isFerry,isRelevant,matchesGoal,neededRange,orderedFor,planFor,playerLine,priority,surveyTags} from './intent.js';
+import {localClosures,withCrossings} from './crossings.js';
+import {blockedFor,goals,isFerry,isRelevant,matchesGoal,neededRange,planFor,playerLine,priority,surveyTags} from './intent.js';
 import {coordinateKey,label,meters,relative,selectNearby,valid,focusFor} from './geo.js';
 import {accessNote,mapOffset,nearbyWorld,revealedPoint} from './world.js';
 import {analysisBody,isolatedChat} from './recovery.js';
@@ -81,7 +82,7 @@ function paired(world,point,places,plan){
     const distance=(a,b)=>world?mapOffset(world,a,b):relative(a,b);
     const match=(item,goals)=>goals.some(g=>matchesGoal(item,g));
     const value=d=>d.distance??(d.ratio*10000);
-    const nearby=places.filter(p=>!plan.denied.some(g=>matchesGoal(p,g))&&p.name!==point.name)
+    const nearby=places.filter(p=>!blockedFor(p,plan)&&!plan.denied.some(g=>matchesGoal(p,g))&&p.name!==point.name)
         .map(p=>({p,d:value(near(p))})).sort((a,b)=>a.d-b.d);
     const left=nearby.filter(o=>match(o.p,targets)).slice(0,32);
     const right=nearby.filter(o=>match(o.p,refs)).slice(0,32);
@@ -96,15 +97,17 @@ function paired(world,point,places,plan){
     return result;
 }
 
-export function selectContext({point,world,visible,places,story,settings,turn}){
+export function selectContext({point,world,visible,places,story,settings,turn,pins,reports}){
+    const access={world,visible,settings,story,pins:pins?.filter(p=>exposed(p,settings)),reports};
     let plan=settings.adapt?turn?.plan||planFor(story):{goals:[],picks:[],denied:[]};
     const available=world?visible:places;
     const seen=available.filter(p=>exposed(p,settings));
     const extended=settings.adapt?settings.maxRange:0;
-    let selected,base,radius;
+    let selected,base,radius,scopePlaces;
     if(world){
-        const scope=worldScope(world,point,seen,settings.range,extended,plan,story);
-        base=scope.base;radius=scope.radius;
+        plan=withCrossings(plan,seen,access);
+        const scope=worldScope(world,point,seen,settings.range,extended,settings.count===1?{...plan,compare:false}:plan,story);
+        base=scope.base;radius=scope.radius;scopePlaces=scope.places;
         if(settings.adapt)plan={...plan,pair:paired(world,point,scope.places,plan)};
         const ids=new Set(scope.places.map(p=>p.id));
         selected=nearbyWorld(world,point,seen.filter(p=>ids.has(p.id)),1,settings.count,story,plan);
@@ -113,12 +116,14 @@ export function selectContext({point,world,visible,places,story,settings,turn}){
         const local=seen.filter(p=>valid(p)&&relative(point,p).distance<=base);
         const extra=(turn?.extra||[]).filter(p=>exposed(p,settings)&&isRelevant(p,plan));
         const pool=unique([...extra,...local]);
+        scopePlaces=pool;
+        plan=withCrossings(plan,pool,access);
         if(settings.adapt)plan={...plan,pair:paired(null,point,pool,plan)};
         selected=selectNearby(point,pool,radius,settings.count,story,plan);
     }
     const outside=selected.filter(p=>base!=null&&p.distance>base);
     const extendedTo=outside.length?radius:0;
-    return {selected,plan,extendedTo,base};
+    return {selected,plan,extendedTo,base,closures:localClosures(plan,scopePlaces,point,world,story)};
 }
 
 // Ask for relevance only. IDs must be members of the actual, disclosed
@@ -173,8 +178,14 @@ export async function planTurn(ctx,provider,params,signal){
     const {plan}=result;
     const categories={临水:'sendNature',登高:'sendNature',绿地:'sendNature',过河:'sendTransport',
         轨道:'sendTransport',航空:'sendTransport',离城:'sendTransport'};
-    const permitted={...plan,goals:plan.goals.filter(g=>settings[categories[g]||'sendCulture']!==false)};
-    const radius=neededRange(permitted,filtered,settings.radius,settings.maxRange);
+    const permitted={...plan,compare:settings.count!==1&&plan.compare,goals:plan.goals.filter(g=>settings[categories[g]||'sendCulture']!==false)};
+    const nearby=filtered.filter(p=>{
+        if(!valid(p)||p.name===point.name)return false;
+        const d=relative(point,p).distance;
+        return d>3&&d<=settings.radius;
+    });
+    const usable=withCrossings(permitted,nearby,{...params,pins:params.pins?.filter(p=>exposed(p,settings))});
+    const radius=neededRange(usable,nearby,settings.radius,settings.maxRange);
     const tags=surveyTags(permitted);
     if(radius<=settings.radius||!tags.length)return result;
     try{
@@ -209,7 +220,7 @@ export async function planTurn(ctx,provider,params,signal){
 }
 export function spatialHint(world,plan,selected,reports,settings,story){
     if(!settings.adapt||!settings.sendEnvironment||!selected.length)return '';
-    const blocked=p=>reports.some(r=>!r.ignored&&r.name===p.name&&r.status==='中断'&&r.source==='亲见');
+    const blocked=p=>blockedFor(p,plan)||!plan.goals.includes('过河')&&reports.some(r=>!r.ignored&&!r.pending&&r.name===p.name&&r.status==='中断'&&r.source==='亲见');
     const matching=g=>selected.filter(p=>matchesGoal(p,g));
     if(wanted(plan)&&settings.infoWater&&settings.infoRoads){
         const way=matching('过河').find(p=>isFerry(p)&&!blocked(p));
@@ -220,6 +231,10 @@ export function spatialHint(world,plan,selected,reports,settings,story){
             return label(rest.name,30)+'距'+label(way.name,30)+'直线约'+apart+'，遮雨及视野待核。';
         }
         if(plan.goals.includes('过河')&&matching('过河').length){
+            const possible=matching('过河').filter(p=>!blocked(p));
+            if(!possible.length)return selected.some(p=>p.focus)?
+                '所问地点受限，过河路线待核。':'当前范围未找到其他过河点。';
+            if(plan.closures&&way&&world)return label(way.name,30)+'的航线和班次待核。';
             if(!world){
                 const water=plan.waters?.length===1?label(plan.waters[0],16):'';
                 return water?'过'+water+'的线路与班次未核实。':'桥渡所通对岸、开航与通行情况待核。';

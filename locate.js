@@ -83,13 +83,14 @@ export function sceneResult(message,names,value=readSceneTag(message)) {
     return {name};
 }
 
-const hypothetical = /想象|梦中|梦里|回忆|梦[到见]|想起|希望|打算|记得|以前|假如|如果|准备|即将|明天|当年|曾经|昨天|去年|上周|还没|没有|未曾|不曾|差点|计划|要不要|想去|听说|回想|可能|会不会|是否|似乎|仿佛|要去|上次|当时|据说|等会儿|假设|万一/;
-function visibleText(message,keepSpeech=false) {
+const hypothetical = /想象|幻想|设想|假使|要是|梦中|梦里|回忆|梦[到见]|想起|希望|打算|记得|以前|假如|如果|准备|即将|明天|当年|曾经|昨天|去年|上周|还没|没有|未曾|不曾|差点|计划|要不要|想去|听说|回想|可能|会不会|是否|似乎|仿佛|要去|上次|当时|据说|等会儿|假设|万一/;
+export function visibleText(message,keepSpeech=false) {
     const text=hideSceneTag(String(message?.mes ?? ''),true)
-        .replace(/<(think|thinking|reasoning|analysis|details|script|style|UpdateVariable)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/gi, '')
+        .replace(/<!--[\s\S]*?(?:-->|$)/g,' ')
+        .replace(/<(think|thinking|reasoning|analysis|details|script|style|UpdateVariable|JSONPatch|SceneLocation|SceneAtlas|StatusBlock|pre|code)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/gi, ' ')
         .replace(/^ *(\x60{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n *\1[^\n]*|(?![\s\S]))/gm,'\n')
         .slice(-32000);
-    return keepSpeech?text:text.replace(/[“「『"][^”」』"\n]*[”」』"]/g,' ');
+    return keepSpeech?text:text.replace(/“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"/g,' ');
 }
 
 // Carry the subject only across an explicit arrival or luggage action, not arbitrary narrative.
@@ -135,10 +136,12 @@ function transitDestination(action) {
 }
 // A named player may be either member of a pair. Only consume the
 // companion when the pair is immediately followed by a movement verb.
-const motion=/^(?:一起|已经|终于|顺利|刚刚|随后|总算|也|都|已|刚){0,3}(?:抵达|到达|到了|到.{2,25}了$|来到|走到|走进|进入|踏入|踏进|进了|走出|步入|站在|回到|推开|换乘|换了船|登上|上了船|在.{2,30}(?:下了?船|上了?岸|下了?车)|从)/;
+const settled=/^在(.{2,36}?)(?:站定|站稳|停住|停[下住]了?脚步|停步)了?$/;
+const motion=/^(?:一起|已经|终于|顺利|刚刚|随后|总算|也|都|已|刚){0,3}(?:抵达|到达|到了|到.{2,25}了$|来到|走到|走进|进入|踏入|踏进|进了|走出|步入|站在|回到|推开|换乘|换了船|登上|上了船|在.{2,36}(?:下了?船|上了?岸|下了?车|站定|站稳|停住|停下了?脚步|停步)|从)/;
 const spectator=/告别|道别|分别|分开|分手|挥手|目睹|注视|盯着|听见|让|替|等着|想|觉得|约好|约定|商量|交谈|聊天|独自|看见|目送|看着|看到|告诉|听说|说|猜|以为|盼|接到|发来|要去|想象|梦|未|不|没|将要|要是|计划|希望/;
 function traveller(piece,playerName) {
-    const text=piece.replace(/^(?:后来|最后|最终|随后|片刻后)(?=玩家|你|我)/,'');
+    const tail=piece.replace(/^(?:后来|最后|最终|随后|片刻后)/,'');
+    const text=/^(?:玩家|你|我)/.test(tail)||playerName&&tail.startsWith(playerName)?tail:piece;
     const who=s=>playerName && s.startsWith(playerName)?'玩家'+s.slice(playerName.length):s;
     const pair=text.match(/^([\u3400-\u9fff·]{1,7}?)(和|与|跟)(.+)$/);
     if (pair&&!spectator.test(pair[1])) {
@@ -154,7 +157,7 @@ function traveller(piece,playerName) {
     }
     return who(text).replace(/^(玩家|你|我)跟在[\u3400-\u9fff·]{1,6}身后(?=走进|踏入|进入|到达|抵达)/,'$1');
 }
-const localPart=/^(?:的)?(?:大厅|大堂|门口|院内|院子|大门|站厅|正门|入口|前台|门前|站台|候车室|候船厅|广场前|正门口|门外|内|外)$/;
+const localPart=/^(?:的)?(?:大厅|大堂|门口|院内|院子|大门|站厅|正门|入口|前台|门前|站台|候车室|候船厅|广场前|正门口|大门口|门外|内|外)$/;
 function knownPart(raw,names) {
     if(names.includes(raw))return raw;
     return names.find(n=>n.length>1 && raw.startsWith(n) && localPart.test(raw.slice(n.length)))||'';
@@ -203,10 +206,10 @@ export function detectScene(message, playerName = '', names=[], onTransit) {
                 const subject = arrivalSubject(pieces,i);
                 if (subject) piece = subject + piece;
             }
-            if (i && /^(?:在|(?:抵达|到达|走进).{2,36}后$)/.test(pieces[i-1]) && /^(?:玩家|你|我)(?:把|递|交|停下|坐下|站定|推门|取出|掏出|举起|签字)/.test(piece)
+            if (i && /^(?:玩家|你|我)(?:先|刚|随即|便|就)?(?:把|递|交|停下|坐下|站定|推门|取出|掏出|举起|签字)/.test(piece)
                 && !(message.is_user && /^你/.test(piece)) && !(message.is_user===false && /^我/.test(piece))) {
-                const loc=pieces[i-1];
-                const there=knownPart(loc.startsWith('在')?loc.slice(1):loc.slice(2,-1).replace(/之$/,''),names);
+                const loc=pieces[i-1].match(/^(?:在|抵达了?|到达了?|走进了?|走到了?|到了)(.{2,36}?)(?:之后|后)?$/);
+                const there=loc&&knownPart(loc[1],names);
                 if(there)return there;
             }
             if (message.is_user && /^你/.test(piece)) continue;
@@ -220,15 +223,25 @@ export function detectScene(message, playerName = '', names=[], onTransit) {
             }
             const entered=action.match(/^推开了?(.{2,32}?(?:大门|正门))$/);
             if (entered && knownPart(entered[1],names))return knownPart(entered[1],names);
+            // “在驿站门前站定” describes the origin. Resolve the landmark
+            // before reading the facing target, never geocode the verb.
+            const stopped=action.match(settled);
+            if(stopped){
+                const place=knownPart(stopped[1],names)||knownPart(stopped[1].replace(/前$/,''),names);
+                if(place)return implicit||place;
+                continue;
+            }
             const back=action.match(/^回(?:到)?了?(.{1,18}?)了?$/);
-            if (back && (names.includes(back[1])||referenceSpec(back[1])))return back[1];
+            const arrived=!message.is_user || /^回[到了]|了$/.test(action) || /^(?:我|玩家|我们|咱们)(?:已经|刚刚|已|刚)/.test(piece);
+            if (back && arrived && (names.includes(back[1])||referenceSpec(back[1])))return back[1];
             const match = action.match(/^(?:抵达了?|到达了?|来到了?|走到了?|到了|去了|进了|(?:走出|走进|踏进|踏入|步入|跨进|进入|回到)了?|身处|位于|站在|停在|置身于|正在|在)(.{2,40})$/)
                 || action.match(/^到(.{2,30})了$/);
             const from = action.match(/^从(.{2,30}?)(?:走了?出来|出来了?|出站了?)$/);
             if (!match && !from) continue;
             const raw = (match || from)[1].split(/(?:之后|停下|下车|等车|等人|等你|散步|坐下|抬头|转身|吃饭|喝咖啡|出站(?!口)|下了车|[，。！…—])/)[0];
             const landed=raw.replace(/(?:下了?船|下了?渡轮|上了?岸|靠岸|下了?飞机)了?$/,'');
-            const name = knownPart(landed,names)||candidate(landed,names);
+            const front=/^(?:站在|停在|在)/.test(action)&&landed.endsWith('前')&&knownPart(landed.slice(0,-1),names);
+            const name = knownPart(landed,names)||front||candidate(landed,names);
             if (name && (names.includes(name) || stationArea(name) || stationParts(name)?.detail || referenceSpec(name) || placeEnd.test(name) || /^(?:北京|上海|广州|深圳|成都|杭州|重庆|武汉|南京|西安|天津|东京|香港|大阪|京都|伦敦|巴黎|纽约|首尔|台北|横滨|新宿|涩谷)$/.test(name))) return implicit||name;
         }
     }

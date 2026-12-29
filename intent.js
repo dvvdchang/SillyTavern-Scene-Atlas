@@ -50,18 +50,22 @@ export function planFor(story) {
             const hit=ask.exec(clause);
             if(!hit)continue;
             const before=clause.slice(0,hit.index),after=clause.slice(hit.index+hit[0].length);
-            if(neg.test(before)||/^(?:就算了|算了|就不用了|不去了|不用找了)/.test(after)){
+            const qualifier=before.replace(/(?:第[一二三四五六七八九十\d]{1,2}|这|那)[家个座处间所条]$/u,'');
+            if(neg.test(qualifier)||/^(?:就算了|算了|就不用了|不去了|不用找了)/.test(after)){
                 denied.add(goal);decided.add(goal);continue;
             }
+            if(/明天|后天|改天|下次|以后|将来|假如|如果/.test(before)&&
+                !/多远|在哪|位置|方向|怎么|哪边|附近|还有|请问|问问|查查|推荐|帮我找|[?？]/.test(text))continue;
             if(done.test(before)||/^(?:完了|完毕|买完了|都买好了)/.test(after)||
-                /(?:朋友|同伴|别人|他|她|他们|旅伴)(?:要|打算|已经|准备|说要|想|先|曾)?(?:去|赶去|自己去)?$/.test(before)&&!/[我咱]/.test(before))continue;
+                /(?:朋友|同伴|别人|他|她|他们|旅伴)(?:要|打算|已经|准备|说要|想|先|曾)?(?:去|赶去|自己去)?$/.test(qualifier)&&!/[我咱]/.test(before))continue;
             decided.add(goal);wanted.push(goal);
         }
     }
     const seeking=/想找|找个|找一[处座个家]|有没|去哪里|在哪|哪儿|能否|怎么|附近|周围|既能|合适|哪里|适合|什么地方|带我去|能够|方便|最好|有没有|可不可以|地方|去处/.test(text);
     const complex=seeking&&(!wanted.length||wanted.length>1||/又|还能|同时|顺便|方便|但|而且|也能|还要|最好|不想|不要/.test(text));
     const idle=!wanted.length&&!seeking&&/闲聊|聊天|谈谈|陪我说|继续聊|坐下来聊|坐着聊|说说话|聊聊|继续交谈/.test(text)&&!/过河|去往|动身|前往|抵达|到了/.test(text);
-    return {goals:wanted.slice(0,4),denied:[...denied],complex,idle,picks:[]};
+    const compare=/(?<!第)(?:两|二|三|几|[2-9])(?:家|处|个|座)|对比|比较|备选|另一家/.test(text);
+    return {goals:wanted.slice(0,4),denied:[...denied],complex,idle,picks:[],compare};
 }
 export function matchesGoal(p,goal){
     if(goal==='过河')return isFerry(p)||isBridge(p)||p.type==='ferry_terminal';
@@ -80,15 +84,18 @@ export function priority(p,plan){
 }
 export const isBridge=p=>p?.type==='bridge'||/桥梁|[桥橋]$|\bbridge\b/i.test(p?.name||'')||p?.kind==='桥梁';
 export const isFerry=p=>!isBridge(p)&&[p?.name,p?.kind,p?.type].some(s=>s&&/渡口|渡头|轮渡|渡$|码头|船埠|ferry|pier/i.test(s));
+export const siteKey=p=>p.id||[p.lat,p.lon,p.name].join('|');
+export const blockedFor=(p,plan)=>!!plan.closures?.has(siteKey(p));
 export function orderedFor(places,plan,focus){
     if(!plan.goals.length&&!plan.picks.length)return [];
-    const sorted=places.filter(p=>p!==focus&&isRelevant(p,plan))
+    const relevant=places.filter(p=>p!==focus&&isRelevant(p,plan));
+    const sorted=relevant.filter(p=>!blockedFor(p,plan))
         .sort((a,b)=>priority(b,plan)-priority(a,plan)||(a.ratio??a.distance)-(b.ratio??b.distance));
     const leading=plan.pair?sorted.filter(p=>plan.pair.includes(p.name)).slice(0,2):sorted.slice(0,1);
     // Don't let several nearby bridges use up every crossing slot.
     if(plan.goals.includes('过河')) {
         for(const match of [isFerry,isBridge]){
-            if(focus&&match(focus))continue;
+            if(focus&&match(focus)&&!blockedFor(focus,plan))continue;
             const option=sorted.find(match);
             if(option&&!leading.includes(option))leading.push(option);
         }
@@ -98,12 +105,15 @@ export function orderedFor(places,plan,focus){
         const option=sorted.find(p=>matchesGoal(p,g));
         if(option)leading.push(option);
     }
-    return [...new Set([...leading,...sorted])];
+    const obstacles=relevant.filter(p=>blockedFor(p,plan)).sort((a,b)=>(a.ratio??a.distance)-(b.ratio??b.distance));
+    return [...new Set([...leading,...sorted,...obstacles])];
 }
 export function neededRange(plan,local,base,cap){
     if(!plan||cap<=base)return base;
-    const missing=plan.goals.filter(g=>!local.some(p=>matchesGoal(p,g))||
-        g==='过河'&&(!local.some(isFerry)||!local.some(isBridge)));
+    const viable=local.filter(p=>!blockedFor(p,plan));
+    const missing=plan.goals.filter(g=>!viable.some(p=>matchesGoal(p,g))||
+        plan.compare&&plan.goals.length===1&&new Set(viable.filter(p=>matchesGoal(p,g)).map(p=>p.name)).size<2||
+        g==='过河'&&(!viable.some(isFerry)||!viable.some(isBridge)));
     const range=Math.min(cap,Math.max(base,...missing.map(g=>goals[g]?.range||0)));
     return range>base?range:base;
 }

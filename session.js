@@ -1,13 +1,15 @@
 import { clamp, coordinateKey, label, pointName, relative, selectNearby, summary, valid, coordinates } from './geo.js';
 import { cardLabel, canSuggest, detectScene, possibleArrival, rankMatches, messagePlace, variablePlace, sceneResult } from './locate.js';
 import { caps, contextPoint, exposed, selectContext, planTurn, spatialHint } from './survey.js';
-import { isRelevant, planFor } from './intent.js';
+import { crossingLines } from './crossings.js';
+import { isRelevant, matchesGoal, planFor } from './intent.js';
 import { bindSceneFormatter, prepareScenePrompt, readSceneRecord, TAG_RULE } from './scene-tag.js';
 import { analysisBody, analysisSources, recoveryInput, requestRecovery } from './recovery.js';
 import { needsReview, changeSet, mergedUpdate, collectReports, editReport, loadReports, reportedPosition, reportLimit, reportLines, reportSignals, UPDATE_RULE } from './updates.js';
 import { cityOf, knownStation, sameStation, stationArea, stationParts } from './places.js';
-import { referenceSpec, resolveLocal } from './references.js';
-import { accessNote, compactXY, knownPlaces, mapId, nearbyWorld, pointIn, ranges, revealedPoint, validXY, worldMatches, worldSummary } from './world.js';
+import { proposedChoice, referenceSpec, resolveLocal } from './references.js';
+import { arrivalFromProse, revisitTarget } from './continuity.js';
+import { accessNote, compactXY, knownPlaces, mapId, mapOffset, nearbyWorld, pointIn, ranges, revealedPoint, validXY, worldMatches, worldSummary } from './world.js';
 import { isPoint, maxEvents, routeFor, samePoint, travelLog, tripHint, tripRecord } from './journey.js';
 import { allowedPins, asChoice, changePin, findPin, loadPins, pinLines, publicPoint, sameLabel, sharedPins, suggest } from './pins.js';
 import { chatWriter } from './writer.js';
@@ -111,8 +113,8 @@ export function session(context, provider, paint, library) {
     const lastConfirmed = () => state.pin ?? state.trail.findLast(r => r.point && matches(context().chat, r));
     const names = () => [...state.aliases.map(r=>r.name),...state.pins.map(p=>p.name),...(world?.places.flatMap(p=>[p.name,...p.aliases])??[])];
     const aliasFor = q=>state.aliases.find(r=>r.name===q);
-    function knownNames(entry,aliases) {
-        const places=Array.isArray(entry?.places)?entry.places:[];
+    function knownNames(entry,aliases,i=context().chat.length-1) {
+        const {places}=candidatePool(entry,i);
         const known=[entry?.point,...places].filter(valid).map(p=>label(p.name)).filter(s=>s.length>=2);
         return [...aliases,...known];
     }
@@ -201,7 +203,7 @@ export function session(context, provider, paint, library) {
             if(tag?.waiting==='途中'){
                 cancel();record(a,{awaiting:'途中',source:'补解析'});
             }else if(tag?.name&&last?.point?.name!==tag.name) {
-                const pool=world?itinerary().visible:last?.places||[];
+                const pool=world?itinerary().visible:candidatePool(last,a.i).places;
                 const found=world?worldMatches(world,tag.name,pool):pool.filter(p=>p.name===tag.name&&valid(p));
                 cancel();
                 if(found.length===1)void setPoint(found[0],'补解析',a);
@@ -220,7 +222,9 @@ export function session(context, provider, paint, library) {
         const last=lastConfirmed();
         if(!manual&&parser.mode==='missing'&&primary&&!primary.issue&&acceptedPosition(primary,a.i))return;
         const point=world?pointIn(world,last?.point):last?.point;
-        const candidates=point?selectContext({point,world,visible:itinerary().visible,places:Array.isArray(last?.places)?last.places:[],
+        const {visible}=itinerary();
+        const candidates=point?selectContext({point,world,visible,pins:visiblePins(),reports:roadEvidence(last,visible),
+            places:Array.isArray(last?.places)?last.places:[],
             settings:state,story:ctx.chat.slice(-3),turn:planValid(survey)?survey.result:null}).selected:[];
         const input=recoveryInput({message,current:point?.name,player:ctx.name1,known:candidates.map(o=>o.name)});
         if(!input){parser.note='没有可解析的正文。';render();return;}
@@ -327,18 +331,120 @@ export function session(context, provider, paint, library) {
         return matches(chat,job.anchor)&&job.anchor.i===chat.findLastIndex(m=>m.is_user&&!m.is_system)&&
             job.origin===originKey(lastConfirmed()?.point);
     }
+    // The search result is transient. Store only the map points that
+    // made it into the player's request, never the prompt or the reply.
+    // Do not expand last.places or change the user's permanent radius.
+    function rememberOffers(job,selected,background,visible,places){
+        if(!job?.result||job.sent||job.pending||
+            job.anchor.i!==context().chat.length-1||!background)return;
+        const printed=new Set(selected.filter(p=>p.name&&background.includes(p.name)).map(p=>p.name));
+        const pool=world?visible:[...(Array.isArray(places)?places:[]),...(job.result.extra||[])];
+        // Retain duplicate-name ambiguity, not a whole radius of candidates.
+        // Two different matches are enough to prohibit an automatic choice.
+        const seen=new Map();
+        for(const p of pool){
+            if(!printed.has(p.name)||!isPoint(p,world)||!exposed(p,state))continue;
+            const same=seen.get(p.name)||[];
+            if(same.length>=2||same.some(o=>samePoint(p,o,world)))continue;
+            same.push(compact(p));
+            seen.set(p.name,same);
+        }
+        job.sent=[...seen.values()].flat();
+    }
+    function candidatePool(last,i){
+        const local=Array.isArray(last?.places)?last.places:[];
+        const fallback={places:local,radius:state.radius};
+        const job=survey,chat=context().chat;
+        if(!last?.point||!job?.sent?.length||job.map!==worldId||
+            job.origin!==originKey(last.point)||!matches(chat,job.anchor)||!state.adapt||
+            !world&&job.result.radius>Math.max(state.radius,state.maxRange)||i<=job.anchor.i)return fallback;
+        const end=Math.min(i,chat.length-1);
+        // Either the reply to this exact request or the very next player
+        // message can use these coordinates. Replaced replies cannot.
+        const between=chat.slice(job.anchor.i+1,end+1).filter(m=>!m.is_system);
+        if(between.length===0||between.length>2||between[0].is_user||pendingSwipe(between[0])||
+            between.length===2&&(!between[1].is_user||!job.reply||!matches(chat,job.reply)))return fallback;
+        if(job.reply&&!matches(chat,job.reply))return fallback;
+        const places=world?[]:local.filter(p=>valid(p)&&relative(last.point,p).distance<=state.radius);
+        // An immediate assistant echo of "the second one" still refers
+        // to the previous ordered list. Never carry this to a later query.
+        const linked=job.list&&between.length===1&&matches(chat,job.list.anchor)&&matches(chat,job.list.reply);
+        for(const p of linked?job.list.sent:job.sent){
+            if(!exposed(p,state)||places.some(o=>o.name===p.name&&samePoint(o,p,world)))continue;
+            places.push(p);
+        }
+        return {places,radius:job.result.radius,reply:between[0],offered:job.sent,links:job.result.links,
+            list:{sent:job.sent,anchor:job.anchor,reply:job.reply}};
+    }
+    function roadEvidence(last,visible,extra=[]){
+        if(!state.updates||!state.enabled)return [];
+        const places=Array.isArray(last?.places)?last.places:[];
+        const sites=[last?.point,...places].filter(Boolean);
+        for(const p of extra)if(!sites.some(q=>q.name===p.name&&samePoint(q,p,world)))sites.push(p);
+        const facts=Array.isArray(last?.environment?.lines)?last.environment.lines.slice(0,20):[];
+        return collectReports(state.reports,context().chat,world,visible,sites.concat(facts).filter(Boolean),matches);
+    }
+    // Consult this branch's verified stops only. A visit cannot disclose a
+    // now-hidden point or bypass a disabled layer, name collision or range.
+    function pastVisit(message,last,trip,completed=false) {
+        if(!state.adapt||!last?.point||trip.moving||!/回|折返/.test(message?.mes))return;
+        const past=revisitTarget(message,trip.journey.stops,context().chat,completed);
+        if(!past||samePoint(past,last.point,world)||!exposed(past,state)||
+            state.pins.some(t=>!t.shared&&sameLabel(t.name,past.name)))return;
+        const sites=world?trip.visible:[...trip.journey.visited,...(last.places||[])];
+        const matchesName=sites.filter(p=>p.name===past.name||p.aliases?.includes(past.name));
+        if(!matchesName.length||!matchesName.every(p=>samePoint(p,past,world)))return;
+        const offset=world?mapOffset(world,last.point,past):relative(last.point,past);
+        const local=world?offset.ratio<=state.range+1e-9:offset.distance<=state.radius;
+        if(!local&&(!state.maxRange||offset.distance==null||offset.distance>state.maxRange))return;
+        return {point:past,radius:world?state.radius:Math.max(state.radius,offset.distance)};
+    }
     async function prepareSearch(i,allowCloud){
         const ctx=context(),chat=ctx.chat,m=chat[i];
         if(!state.enabled||!state.adapt||!m?.is_user||m.is_system||i!==chat.length-1)return;
         if(planValid(survey)&&survey.anchor.i===i)return;
-        endSurvey();
         const last=row();
-        if(!last?.point||last.awaiting||itinerary().moving)return;
+        const prior=candidatePool(last,i);
+        endSurvey();
+        const trip=itinerary();
+        if(!last?.point||last.awaiting||trip.moving)return;
         const here=world?pointIn(world,last.point):last.point;
         const turn=chat.slice(-3).filter(m=>!m.is_system);
         const plan=planFor(turn);
+        // A completed arrival already refreshes this point. Don't repeat
+        // the errand's wider search unless the player also asks a new question.
+        if(last.i===i&&plan.goals.length&&plan.goals.every(g=>matchesGoal(here,g))&&
+            !/附近|周围|另[一家]|找|还有|继续|再|[?？]/.test(m.mes))return;
+        // A remembered visit may supply one destination, never a move.
+        // Respect current visibility and range even when the log is longer.
+        const recall=pastVisit(m,last,trip);
+        if(recall){
+            const {point:past,radius}=recall;
+            survey={anchor:anchor(chat,i),map:worldId,origin:originKey(last.point),pending:false,
+                result:{plan:{...plan,picks:[past.name],choice:past.name},extra:world?[]:[past],radius,
+                    search:'回访 · '+past.name}};
+            render();return;
+        }
+        if(prior.reply){
+            const chosen=proposedChoice(turn,here,prior.offered,prior.reply,prior.radius,!!world);
+            if(chosen){
+                const key=!world&&coordinateKey(chosen);
+                const links=key&&prior.links?.[key]?{[key]:prior.links[key]}:undefined;
+                survey={anchor:anchor(chat,i),map:worldId,origin:originKey(last.point),pending:false,list:prior.list,
+                    result:{plan:{...plan,picks:[chosen.name],choice:chosen.name},extra:world?[]:[chosen],links,radius:prior.radius,
+                        search:'沿用上轮地点 · '+chosen.name}};
+                render();return;
+            }
+        }
         const source=allowCloud&&plan.complex?planningSource:'';
-        if(!source&&(!plan.goals.length||world||!state.maxRange||!provider.explore))return;
+        if(!source&&(!plan.goals.length||world||!state.maxRange||!provider.explore)){
+            if(plan.compare||world){
+                survey={anchor:anchor(chat,i),map:worldId,origin:originKey(last.point),pending:false,
+                    result:{plan,radius:state.radius}};
+                render();
+            }
+            return;
+        }
         const controller=new AbortController();
         const job={anchor:anchor(chat,i),map:worldId,origin:originKey(last.point),controller,pending:true};
         survey=job;
@@ -352,6 +458,7 @@ export function session(context, provider, paint, library) {
         });
         try {
             const request=planTurn(ctx,provider,{world,point:here,places:Array.isArray(last.places)?last.places:[],visible,
+                pins:visiblePins(),reports:roadEvidence(last,visible),
                 settings:state,story:turn,source,onPartial:data=>{job.partial=data}},controller.signal);
             const result=await Promise.race([request,deadline]);
             if(!planValid(job)||chat.length!==i+1)return;
@@ -411,13 +518,20 @@ export function session(context, provider, paint, library) {
         const story=ctx.chat?.slice(-3).filter(m=>!m.is_system)??[];
         const atPoint=enabled && !awaiting && point;
         const activeSurvey=planValid(survey)?survey:null;
-        let {selected,plan,base,extendedTo}=atPoint?selectContext({
+        const pins=enabled?allowedPins(state,world,visible,journey.visited):[];
+        const activeUpdates=enabled&&state.updates;
+        const reports=activeUpdates?roadEvidence(last,visible,activeSurvey?.result?.extra):[];
+        let {selected,plan,base,extendedTo,closures=[]}=atPoint?selectContext({
+            pins,reports,
             point,world,visible,places:Array.isArray(last.places)?last.places:[],story,settings:state,turn:activeSurvey?.result,
         }):{selected:[],plan:{goals:[]}};
         const original=selected;
-        const pins=enabled?allowedPins(state,world,visible,journey.visited):[];
-        const shareable=atPoint?sharedPins(pins,point,world,plan,story,state):[];
-        const maxNotes=Math.min(105,state.budget-78);
+        const authored=closures.filter(r=>r.fromNote).map(r=>r.site);
+        const described=authored.length?contextPoint(world,point,visible,[...selected,...authored],state):point;
+        const road=crossingLines(closures,described,Math.min(85,state.budget-78));
+        const shareable=atPoint?sharedPins(pins,point,world,plan,story,state)
+            .filter(p=>!road.included.some(r=>r.pin===p.id)):[];
+        const maxNotes=Math.min(105,state.budget-78)-road.text.length;
         const usedPins=[];
         const protectedSite=p=>p.focus||p.requestedSide||plan.pair?.includes(p.name)||isRelevant(p,plan);
         const directed=!!(plan.goals.length||plan.picks?.length||selected.some(p=>p.focus));
@@ -440,9 +554,10 @@ export function session(context, provider, paint, library) {
         }
         const personal=pinLines(usedPins,remaining,maxNotes,world);
         if(personal.text)selected=remaining;
-        const forModel=atPoint?contextPoint(world,point,visible,selected,state):point;
+        const forModel=atPoint?authored.length&&original===selected?described:
+            contextPoint(world,point,visible,[...selected,...authored],state):point;
         const display=atPoint&&(!state.sendNature||!state.sendCulture||!state.sendTransport)?selectContext({
-            point,world,visible,places:Array.isArray(last.places)?last.places:[],story,turn:activeSurvey?.result,
+            point,world,visible,pins,reports,places:Array.isArray(last.places)?last.places:[],story,turn:activeSurvey?.result,
             settings:{...state,sendNature:true,sendCulture:true,sendTransport:true},
         }).selected:original;
         const position=atPoint?positionContext(point,last,visible):{note:'',conflict:''};
@@ -451,9 +566,6 @@ export function session(context, provider, paint, library) {
         const relief=wantsRelief() && environment?.relief || null;
         const extended=activeSurvey?.result?.links;
         const links=extended?{...extended,...environment?.links}:environment?.links;
-        const activeUpdates=enabled&&state.updates;
-        const reports=activeUpdates?collectReports(state.reports,ctx.chat,world,visible,
-            [point,...(Array.isArray(last?.places)?last.places:[]),...facts].filter(Boolean),matches):[];
         for(const item of reports)if(item.review){item.viewKey=id;item.viewEpoch=epoch}
         const recent=ctx.chat.length-1-(ctx.chat.at(-1)?.is_user?1:0);
         const target=activeUpdates?reportTarget():null;
@@ -464,13 +576,15 @@ export function session(context, provider, paint, library) {
         const issue=reports.some(r=>r.pending&&!r.ignored)?'有设施损毁的描述待核。确认前仅提示通行待核。':latest?.issue||(latest?.proof&&!acceptedPosition(latest,target.i)?
             '在场依据与位置不符，已按正文核对。':missingRecord?'本轮未附地理变化，有需要可补记。':'');
         const allowed=r=>{
+            if(['通行','中断','受限'].includes(r.status)&&road.included.some(c=>c.site.name===r.name))return false;
             if(personal.included.some(t=>t.access&&[t.name,t.original].some(n=>sameLabel(n,r.name))&&
                 ['通行','中断','受限'].includes(r.status)))return false;
             if(state.pins.some(t=>!t.shared&&sameLabel(t.name,r.name)&&!sameLabel(t.point.name,r.name)))return false;
             const site=(world?visible:last?.places)?.find?.(p=>p.name===r.name);
             return exposed(site||r,state);
         };
-        const notes=atPoint?personal.text+reportLines(reports.filter(allowed),forModel,selected,story,Math.min(105,state.budget-84)-personal.text.length,{...state,worldId,recent}):'';
+        const notes=atPoint?road.text+personal.text+reportLines(reports.filter(allowed),forModel,selected,story,
+            Math.min(105,state.budget-84)-personal.text.length-road.text.length,{...state,worldId,recent}):'';
         function describe(budget,point) {
             let background='';
             const share=enabled && route && state.sendTrip;
@@ -521,10 +635,19 @@ export function session(context, provider, paint, library) {
             if(!extra||!forModel?.note)return forModel;
             const fresh=reports.filter(r=>!r.ignored&&r.source==='亲见'&&(extra.includes(r.name+'（'+r.status)||
                 r.pending&&extra.includes(r.name+'（通行待核')));
+            if(road.text&&extra.includes(road.text))
+                for(const c of road.included)fresh.push({name:c.site.name,status:'中断'});
             if(personal.text&&extra.includes(personal.text))
                 for(const t of personal.included)if(t.access)fresh.push({name:t.original||t.name,status:'受限'});
-            const note=forModel.note.split(/(?<=[。！？!?])/u).filter(line=>!fresh.some(r=>
-                ['通行','受限','中断'].includes(r.status)&&line.includes(r.name)&&(accessNote({note:line})||/有船|渡船|帆船|船只|班船|班车|航班|航线|通向/.test(line)))).join('');
+            const changed=fresh.filter(r=>['通行','受限','中断'].includes(r.status));
+            const note=forModel.note.split(/(?<=[。！？!?])/u).map(line=>{
+                if(!changed.some(r=>line.includes(r.name))||
+                    !(accessNote({note:line})||/有船|渡船|帆船|船只|班船|班车|航班|航线|通向/.test(line)))return line;
+                // When two crossings share a sentence, correcting one must
+                // not erase an independently verified closure on the other.
+                return closures.filter(r=>r.fromNote&&line.includes(r.site.name)&&
+                    !changed.some(c=>c.name===r.site.name)).map(r=>r.site.name+r.status+'。').join('');
+            }).join('');
             return note===forModel.note?forModel:{...forModel,note};
         };
         let background=initial;
@@ -552,6 +675,7 @@ export function session(context, provider, paint, library) {
                 background=initial.replace('当前位置：','地图参照：');
             }
         }
+        if(atPoint)rememberOffers(activeSurvey,selected,background,visible,last.places);
         prompt(background);
         const saved=enabled && awaiting && !moving ? choicesFor(current?.choices,visible) : [];
         const offered = !searching && !pending && !results.length && dismissed!==current && saved.length>0;
@@ -997,7 +1121,8 @@ export function session(context, provider, paint, library) {
             const before=automatic?a.i:chat.length;
             const history=state.trail.filter(r=>r.point && r.i<before && matches(chat,r)).reverse().map(r=>r.point);
             const previous=chat.slice(Math.max(current?.i??0,0,before-4),before).findLast(m=>!m.is_system && !m.is_user);
-            const local=resolveLocal(q,current,history,previous,state.radius);
+            const pool=candidatePool(current,before);
+            const local=resolveLocal(q,current?{...current,places:pool.places}:current,history,previous,pool.radius);
             if (local) {
                 cancel();
                 if (automatic && local.point) {
@@ -1036,9 +1161,29 @@ export function session(context, provider, paint, library) {
         if(!previous?.point||previous.i>=i||!chat[i-1]?.is_user||!chat[i]||chat[i].is_user||chat[i].is_system)return;
         const trip=itinerary();
         if(trip.moving)return;
-        const target=world?nearbyWorld(world,pointIn(world,previous.point),trip.visible,state.range,1,[chat[i-1]])[0]:
-            selectNearby(previous.point,Array.isArray(previous.places)?previous.places:[],state.radius,1,[chat[i-1]])[0];
+        const pool=candidatePool(previous,i);
+        const offered=world&&pool.offered?trip.visible.filter(p=>pool.offered.some(q=>p.id===q.id)):null;
+        const target=world?nearbyWorld(world,pointIn(world,previous.point),offered||trip.visible,offered?1:state.range,1,[chat[i-1]])[0]:
+            selectNearby(previous.point,pool.places,pool.radius,1,[chat[i-1]])[0];
         if(target?.focus)return target;
+    }
+    function inferredArrival(i,previous) {
+        const {chat,name1}=context(),reply=chat[i];
+        if(!previous?.point||previous.i>=i||!reply||reply.is_user||reply.is_system||pendingSwipe(reply))return;
+        // An opted-in parser still owns a missing marker. Recording a guess
+        // here would prevent that parser from applying its verified result.
+        if(state.updates&&['missing','separate'].includes(parser.mode))return;
+        const trip=itinerary();
+        if(trip.moving)return;
+        const pool=candidatePool(previous,i);
+        const origin=pointIn(world,previous.point);
+        const available=world?trip.visible.filter(p=>mapOffset(world,origin,p).ratio<=state.range+1e-9||
+            pool.offered?.some(o=>o.id===p.id)):pool.places.filter(p=>valid(p)&&relative(origin,p).distance<=pool.radius);
+        const found=arrivalFromProse(reply,name1,available,chat[i-1]);
+        if(!found||!exposed(found,state)||samePoint(found,origin,world))return;
+        if(state.pins.some(p=>!p.shared&&sameLabel(p.name,found.name)))return;
+        if(world&&worldMatches(world,found.name).length!==1)return;
+        return found;
     }
     function follow(i, force = false, supplied = '') {
         if (!ready()) return;
@@ -1066,14 +1211,16 @@ export function session(context, provider, paint, library) {
         // unnamed interior. Neither can make a bystander's arrival our own.
         const supported=together?.proof&&candidate===together.position&&
             reportedPosition({...together,named:true},chat[i-1],context().name1,knownNames(previous,savedNames))&&
-            (world?worldMatches(world,candidate,itinerary().visible):previous?.places?.filter(p=>p.name===candidate))?.length===1;
+            (world?worldMatches(world,candidate,itinerary().visible):candidatePool(previous,i).places.filter(p=>p.name===candidate))?.length===1;
         const field=(!separate||supported)?candidate:'';
         if (!force && previous?.i === i && previous.mark === a.mark && (!field || previous.source === '手动')) return;
         const tag = !field ? turnTag(i,savedNames) : null;
         if (tag?.stay || (tag?.waiting==='未知' && previous?.awaiting)) return;
         let transitTarget;
+        const history=!world&&chat[i]?.is_user&&/站定|站稳|停下了?脚步|停步|停住/.test(chat[i].mes)?
+            itinerary().journey.visited.filter(p=>exposed(p,state)):[];
         const prose = !field && (!tag || tag.waiting==='途中') ?
-            detectScene(chat[i],context().name1,knownNames(previous,savedNames),value=>{transitTarget=value}) : '';
+            detectScene(chat[i],context().name1,knownNames(previous,savedNames,i).concat(history.map(p=>p.name)),value=>{transitTarget=value}) : '';
         if (tag?.waiting || prose==='途中') {
             cancel();
             if(prose==='途中')followDeparture(a,transitTarget);
@@ -1086,7 +1233,13 @@ export function session(context, provider, paint, library) {
             if (!tag?.name || tag.name===last?.name || sameStation(last,stationParts(tag.name))) return;
         }
         const name = field || tag?.name || prose;
+        if(!field&&!tag&&chat[i]?.is_user&&/回到/.test(chat[i].mes)&&(!name||referenceSpec(name))){
+            const recall=pastVisit(chat[i],previous,itinerary(),true);
+            if(recall)return setPoint(recall.point,'剧情',a);
+        }
         if(!name && !tag) {
+            const found=inferredArrival(i,previous);
+            if(found)return setPoint(found,'正文推断',a);
             const target=turnGoal(i,previous);
             if(target && possibleArrival(chat[i-1],chat[i],context().name1,target.name)) {
                 cancel();
@@ -1100,6 +1253,12 @@ export function session(context, provider, paint, library) {
         const saved = aliasFor(name);
         const same = saved ? samePoint(previous?.point,saved.point,world) : previous?.point?.name === name;
         if (!name || (same && !previous.failed)) return;
+        if(history.length && !saved && !state.pins.some(p=>sameLabel(p.name,name))){
+            const known=history.filter(p=>p.name===name);
+            const close=!previous?.point||known.length===1&&relative(previous.point,known[0]).distance<=80000;
+            if(known.length===1&&close&&!candidatePool(previous,i).places.some(p=>p.name===name&&!samePoint(p,known[0],null)))
+                return setPoint(known[0],'剧情',a);
+        }
         if (active?.query === name && active.i === a.i && active.mark === a.mark) return;
         if (!force && previous?.awaiting === name && previous.i === i && previous.mark === a.mark) return;
         return search(name, true, { ...a, automatic: true, query: name, source: field ? '变量' : tag ? '回合标记' : '剧情' });
@@ -1356,6 +1515,8 @@ export function session(context, provider, paint, library) {
             if(analysisTask&&!analysisMatches(analysisTask.a))stopAnalysis();
             if(event==='MESSAGE_SWIPED'||event==='MESSAGE_EDITED')parser.note='';
             if(event==='MESSAGE_SWIPED'&&pendingSwipe(chat[i])){render();return;}
+            if(event==='MESSAGE_RECEIVED'&&planValid(survey)&&survey.sent?.length&&!survey.reply&&
+                !chat[i]?.is_user&&!chat[i]?.is_system&&i===chat.length-1)survey.reply=anchor(chat,i);
             if(event==='MESSAGE_RECEIVED'&&armed&&armed.chatKey===id&&armed.worldId===worldId&&i===chat.length-1&&i>=armed.min){
                 armed.reply=reportTarget();
                 armed.swipe=chat[i]?.swipe_id??0;

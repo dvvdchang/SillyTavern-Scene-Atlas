@@ -108,7 +108,7 @@ export function nearbyWorld(w,point,known,range,count,story,plan=planFor(story))
     const {kind,specific,ignored,avoid=[]}=currentNeed(story);
     const eligible=known.filter(p=>p.id!==point.id && !ignored.has(p.kind) && !avoid.some(re=>re.test(p.name)))
         .map(p=>({...p,...mapOffset(w,point,p)})).filter(p=>p.ratio>1e-7 && (range===1||p.ratio<=range+1e-9));
-    const focus=askedAbout(story,eligible);
+    const focus=(plan.choice&&eligible.find(p=>p.name===plan.choice))||askedAbout(story,eligible);
     if(focus)focus.focus=true;
     const refs=new Set(requestedSides(story,focus,eligible));
     const ranked=orderedFor(eligible,plan,focus);

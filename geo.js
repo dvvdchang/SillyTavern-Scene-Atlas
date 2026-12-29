@@ -1,4 +1,4 @@
-import { followup, orderedFor, planFor, playerLine } from './intent.js';
+import { blockedFor, followup, orderedFor, planFor, playerLine } from './intent.js';
 
 export const MAX_LAT = 85.0511287;
 export const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
@@ -148,13 +148,14 @@ export function focusFor(story,places,requireCue=false) {
             const before=text.slice(Math.max(0,i-65),i).split(/[,.!?:;\n。…]/).at(-1);
             const after=text.slice(i+name.length,i+name.length+25).split(/[,.!?:;\n。]/)[0];
             if (/(?:不去|不想去|别去|没去|离开|走出|而不是|不要去|回忆起|不打算去|刚从|来自|途经|路过|经由|经过|绕开|避开|不往|不去看|不去找|从|告别)$/.test(before))continue;
-            if (/(?:不|没|别|未)(?:愿意|准备|打算|再|想|要|会|能|决定){0,3}(?:去|前往|赶往|到|走去|面朝|面向)$/.test(before))continue;
+            if (/(?:不|没|别|未)(?:愿意|准备|打算|再|想|要|会|能|决定|用|有){0,3}(?:去|前往|赶往|到|走去|面朝|面向|返?回到?|折返)$/.test(before))continue;
             const question=/哪边|在哪|朝哪|方向|几公里|多远|距离|怎么去|怎么走|怎么到|什么方位|海拔|高差|路线/.test(before.slice(-15)+after);
             const face=/(?:面向|面朝|正对着?|朝着|望向|看向|面对)$/.test(before);
-            const want=/(?:到|去|往|找|向|赶赴|靠近|寻找|送到|直奔|抵达)(?:了|那座|那家|附近的)?$/.test(before);
+            const returning=/(?:返?回到?|折返)(?:了|那座|那家)?$/.test(before);
+            const want=returning||/(?:到|去|往|找|向|赶赴|靠近|寻找|送到|直奔|抵达)(?:了|那座|那家|附近的)?$/.test(before);
             const sideStory=/(?:他|她|别人|朋友|同伴|旅伴|队友|同行者|有人|向导|听说|传说|提到|听闻|记得|回忆|曾经|上次|昨天|去年)/.test(before)
-                && !/(?:我|我们|咱们|玩家)(?:自己|一起|打算|也|则|现在|要|马上|步行|决定|想|正|先|只|得|还){0,4}(?:去|前往|赶赴|到|面向|面朝|走去|出发去)$/.test(before);
-            const joint=/(?:和|跟|与|陪|同)(?:我|我们|她|他|同伴|朋友|旅伴|队友|同行者)(?:一起|结伴|步行|开车|搭船|现在|先|出发|动身){0,4}(?:去|到|前往|赶往|走去)$/.test(before);
+                && !/(?:我|我们|咱们|玩家)(?:自己|一起|打算|也|则|现在|要|马上|步行|决定|想|正|先|只|得|还){0,4}(?:去|前往|赶赴|到|面向|面朝|走去|出发去|返?回到?|折返)$/.test(before);
+            const joint=/(?:和|跟|与|陪|同)(?:我|我们|她|他|同伴|朋友|旅伴|队友|同行者)(?:一起|结伴|步行|开车|搭船|现在|先|出发|动身){0,4}(?:去|到|前往|赶往|走去|返?回到?|折返)$/.test(before);
             if(sideStory&&!joint&&!question&&!face)continue;
             const later=/改天|明天|等会儿|下次|以后|到时候|后天|将来/.test(before);
             const actor=joint||/(?:我|咱们|玩家)/.test(before)&&!/转告|告诉|吩咐|让他|让她/.test(before);
@@ -214,7 +215,11 @@ export function selectNearby(point, places, radius, count, story = '', plan=plan
         categories.set(p.kind, (categories.get(p.kind) || 0) + 1);
         chosen.push(p);
     }
-    const focus=focusFor(story,all);
+    const explicit=plan.choice&&all.find(p=>p.name===plan.choice);
+    let focus=explicit||focusFor(story,all);
+    // In “the ferry is shut; where else can we cross?” a bare mention
+    // describes an obstacle. A question about that very site still wins.
+    if(!explicit&&focus&&blockedFor(focus,plan))focus=focusFor(story,all,true);
     if (focus) { focus.focus=true;take(focus); }
     for(const p of requestedSides(story,focus,all))take({...p,requestedSide:true});
     const guided=orderedFor(all,plan,focus);
